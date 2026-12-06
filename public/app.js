@@ -88,7 +88,7 @@ function shell(active) {
   const me = S.me;
   return `
   <header class="topbar">
-    <div class="pageline"><span class="w">P${location.hash.startsWith('#/news') ? 101 : location.hash.startsWith('#/updates') ? 190 : location.hash.startsWith('#/email') ? 180 : location.hash.startsWith('#/rate') ? 312 : location.hash.startsWith('#/live') ? 310 : location.hash.startsWith('#/player') ? 306 : (TABS.find((t) => t.id === active) || TABS[0]).page}</span><span class="c">FUDBAL</span><span class="y clock">${clockText()}</span></div>
+    <div class="pageline"><span class="w">P${location.hash.startsWith('#/news') ? 101 : location.hash.startsWith('#/poll') ? 320 : location.hash.startsWith('#/updates') ? 190 : location.hash.startsWith('#/email') ? 180 : location.hash.startsWith('#/rate') ? 312 : location.hash.startsWith('#/live') ? 310 : location.hash.startsWith('#/player') ? 306 : (TABS.find((t) => t.id === active) || TABS[0]).page}</span><span class="c">FUDBAL</span><span class="y clock">${clockText()}</span></div>
     <div class="titleband"><span class="dh">FUDBAL TEXT</span><span class="who"><span class="c hide-sm">${esc(me.name.toUpperCase())}</span>${me.is_spectator ? ' <span class="c">👀</span>' : ''}${me.is_admin ? ' <span class="m">ADMIN</span>' : me.admin_account ? ' <button class="linkbtn m" id="adminpin">[ADMIN]</button>' : ''} <a class="linkbtn newslink" id="newslink" href="#/news">[NEWS${S.newsUnread ? ` <span class="nb">${S.newsUnread}</span>` : ''}]</a> <button class="linkbtn" id="logout">[EXIT]</button></span></div>
   </header>
   <main id="view"></main>
@@ -125,6 +125,7 @@ async function route() {
     else if (page === 'player' && arg) await viewProfile(Number(arg));
     else if (page === 'news') await viewNews();
     else if (page === 'updates') viewUpdates();
+    else if (page === 'poll') await viewPoll();
     else if (page === 'email') viewEmail();
     else if (page === 'rate' && arg) await viewRate(Number(arg));
     else if (page === 'fixtures') await viewFixtures();
@@ -357,6 +358,8 @@ function todoHtml(items) {
       <span class="dim">${esc(t.label)} · ${left(t.closes_at)}</span></span><span class="go">›</span></a>`;
     if (t.type === 'rate') return `<a class="todo-item y" href="#/rate/${t.match_id}"><span class="ti">⭐</span><span class="tt"><b>RATE THE PLAYERS${t.done ? ` (${t.done}/${t.total})` : ''}</b>
       <span class="dim">${esc(t.label)} · ${left(t.closes_at)}</span></span><span class="go">›</span></a>`;
+    if (t.type === 'poll') return `<a class="todo-item g" href="#/poll"><span class="ti">🍽</span><span class="tt"><b>VOTE: ${esc(t.title.toUpperCase())}</b>
+      <span class="dim">${t.count} voted so far · ${left(t.closes_at)}</span></span><span class="go">›</span></a>`;
     return `<a class="todo-item c" href="#/match/${t.match_id}/predict"><span class="ti">🔮</span><span class="tt"><b>PREDICT THE SCORE</b>
       <span class="dim">${fmtShort(t.starts_at)} ${fmtTime(t.starts_at)} · ${t.count} guess${t.count === 1 ? '' : 'es'} so far</span></span><span class="go">›</span></a>`;
   };
@@ -747,6 +750,10 @@ function newsItem(n, full) {
     head = `<span class="r">🎥 MATCH VIDEO</span>`;
     bodyHtml = `<div class="nabl"><b class="y">${n.match_id ? `<a class="plink" href="#/match/${n.match_id}">${esc(n.title.split(': ').slice(1).join(': '))}</a>` : esc(n.title)}</b></div>
       <div class="nbody"><a class="btn sm primary" href="${esc(n.body)}" target="_blank" rel="noopener">▶ Watch on YouTube</a></div>`;
+  } else if (n.kind === 'poll') {
+    const [label, ...rest] = n.title.split(': ');
+    head = `<span class="g">${label.startsWith('🍽') ? '' : '🍽 '}${esc(label)}</span>`;
+    bodyHtml = `<div class="nabl"><b class="y"><a class="plink" href="#/poll">${esc(rest.join(': '))} ›</a></b></div><div class="nbody">${esc(n.body)}</div>`;
   } else head = `<span class="y">${esc(n.title.toUpperCase())}</span>`;
   return `<div class="news-item ${n.pinned ? 'pinned' : ''} ${n.id > newsSeen() ? 'unread' : ''}">
     <div class="nhead">${n.pinned ? '<span class="m">📌</span> ' : ''}${head}<span class="spacer"></span><span class="dim nd">${fmtStamp(n.created_at)}</span></div>
@@ -776,6 +783,13 @@ function newsShare(n) {
 // ---------- what's new in the app (P190) ----------
 // Newest first. `en` is shown on the page, `sr` goes into the WhatsApp message (Serbian latin, no diacritics).
 const UPDATES = [
+  { date: '2026-12-06', title: 'Polls: where do we go for dinner?', en: [
+    'New page P320 (🍽 Poll, in the News page). Suggest a restaurant and vote where we go. One vote each; tap again to change or take it back until the poll closes.',
+    'Everyone sees who voted for what. At closing time the winner goes in the news; admins can share the result to WhatsApp.',
+  ], sr: [
+    'Nova strana P320 (🍽 Poll, na strani News): predlozite restoran i glasajte gde idemo. Jedan glas po osobi, moze da se promeni dok glasanje traje.',
+    'Svi vide ko je za sta glasao. Kad se glasanje zatvori, pobednik ide u vesti.',
+  ] },
   { date: '2026-11-07', title: 'Everyone who was IN can rate and vote', en: [
     'Everyone marked IN for a match (waiting list too) can rate players and vote man of the match, and can be rated, even if they were missing from the line-up.',
     'Auto-balance puts everyone on a team: the bench grows as needed instead of stopping at 4.',
@@ -894,6 +908,136 @@ function viewUpdates() {
   }));
 }
 
+// ---------- polls (P320): suggest places, one vote each ----------
+const localInput = (d) => { const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
+const SR_DAYS = ['ned', 'pon', 'uto', 'sre', 'cet', 'pet', 'sub'];
+function pollText(p) {
+  const head = `📺 *FUDBAL TEXT P320*\n🍽 *${p.title.toUpperCase()}*\n\n`;
+  const glas = (n) => `${n} ${n === 1 ? 'glas' : 'glasova'}`;
+  const list = p.options.filter((o) => o.votes).map((o, i) => `${i + 1}. ${o.name} – ${glas(o.votes)}`);
+  let body;
+  if (p.status === 'open') {
+    const d = dt(p.closes_at);
+    body = `Gde idemo? Predlozite mesto i glasajte do ${SR_DAYS[d.getDay()]} ${d.getDate()}.${d.getMonth() + 1}. u ${fmtTime(p.closes_at)}.` +
+      (list.length ? `\n\nTrenutno:\n${list.join('\n')}` : '');
+  } else {
+    const w = p.options.find((o) => o.id === p.winner_id);
+    const others = p.options.filter((o) => o.votes && o.id !== p.winner_id).map((o, i) => `${i + 2}. ${o.name} – ${glas(o.votes)}`);
+    body = w ? `Pobednik: *${w.name.toUpperCase()}*${w.place ? ` (${w.place})` : ''} – ${glas(w.votes)}${others.length ? `\n${others.join('\n')}` : ''}`
+      : p.tie.length ? `Nereseno: ${p.options.filter((o) => p.tie.includes(o.id)).map((o) => `*${o.name}*`).join(' i ')} – ${glas(p.options[0].votes)}` : 'Niko nije glasao.';
+  }
+  return `${head}${body}\n\n${location.origin}/#/poll`;
+}
+function pollForm(p, done) {
+  const isNew = !p;
+  const def = new Date(Date.now() + 5 * 864e5); def.setHours(22, 0, 0, 0);
+  modal(isNew ? 'New poll' : p.status === 'open' ? 'Change poll' : 'Reopen poll', `
+    <form id="plf">
+      <label class="f"><span>Title</span><input type="text" name="title" value="${esc(isNew ? 'Half-season dinner' : p.title)}" maxlength="60" required></label>
+      <label class="f"><span>Voting closes</span><input type="datetime-local" name="closes_at" value="${esc(isNew || p.status !== 'open' ? localInput(def) : p.closes_at)}" required></label>
+      ${isNew ? '<p class="muted" style="margin-top:0">It goes in the news and on everyone\'s to-do. Anyone can suggest places; one vote each, changeable until it closes.</p>' : ''}
+      <div class="err" id="plerr"></div>
+      <div class="btn-row" style="justify-content:flex-end"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">${isNew ? 'Start poll' : p.status === 'open' ? 'Save' : 'Reopen'}</button></div>
+    </form>`, (root, close) => {
+    $('#plf', root).onsubmit = async (e) => {
+      e.preventDefault();
+      const body = { title: e.target.title.value, closes_at: e.target.closes_at.value };
+      try { const r = isNew ? await api('POST', '/api/polls', body) : await api('PUT', `/api/polls/${p.id}`, body); close(); toast(isNew ? 'Poll started' : 'Poll saved'); done(r.poll); }
+      catch (err) { $('#plerr', root).textContent = err.message; }
+    };
+  });
+}
+function pollOptionForm(p, done) {
+  modal('Suggest a place', `
+    <form id="pof">
+      <label class="f"><span>Restaurant name</span><input type="text" name="name" maxlength="50" required></label>
+      <label class="f"><span>Where? (optional)</span><input type="text" name="place" maxlength="60" placeholder="e.g. Zemun, by the river"></label>
+      <label class="f"><span>Google Maps / website link (optional)</span><input type="text" name="link" maxlength="300" placeholder="https://maps.app.goo.gl/…"></label>
+      <label class="f"><span>Why there? (optional)</span><input type="text" name="note" maxlength="120" placeholder="e.g. big tables, cheap beer"></label>
+      <label class="check"><input type="checkbox" name="vote" ${p.my_vote ? '' : 'checked'}> Also vote for it</label>
+      <div class="err" id="poerr"></div>
+      <div class="btn-row" style="justify-content:flex-end"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">Add</button></div>
+    </form>`, (root, close) => {
+    $('#pof', root).onsubmit = async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      try { const r = await api('POST', `/api/polls/${p.id}/options`, { name: f.name.value, place: f.place.value, link: f.link.value, note: f.note.value, vote: f.vote.checked }); close(); toast('Added'); done(r.poll); }
+      catch (err) { $('#poerr', root).textContent = err.message; }
+    };
+  });
+}
+async function viewPoll() {
+  const v = mount('poll');
+  let { poll: p } = await api('GET', '/api/polls/current');
+  const admin = S.me.is_admin;
+  const draw = () => {
+    if (!p) {
+      v.innerHTML = `<div class="panel"><div class="panel-h">Poll</div><div class="empty-state"><div class="ico">NO POLL</div>
+        <p>${admin ? 'Start one, e.g. where we go for dinner.' : 'Nothing to vote on right now.'}</p>
+        ${admin ? '<button class="btn primary" id="plnew">+ Start a poll</button>' : ''}</div></div>`;
+      const nb = $('#plnew', v); if (nb) nb.onclick = () => pollForm(null, (np) => { p = np; draw(); });
+      return;
+    }
+    const open = p.status === 'open';
+    const max = Math.max(1, ...p.options.map((o) => o.votes));
+    const w = p.options.find((o) => o.id === p.winner_id);
+    const left = p.eligible - p.total_votes;
+    const opt = (o) => {
+      const mine = o.id === p.my_vote, lead = o.votes && o.votes === p.options[0].votes;
+      const canDel = open && (admin || o.added_by === S.me.id);
+      return `<div class="opt ${mine ? 'mine' : ''} ${lead ? 'lead' : ''} ${open ? 'can' : ''}" data-o="${o.id}">
+        <span class="nm">${esc(o.name)}</span><span class="ct">${o.votes}</span>
+        <span class="info">${[o.place, o.note].filter(Boolean).map(esc).join(' · ')}${o.added_by_name ? `${o.place || o.note ? ' · ' : ''}by ${esc(o.added_by_name)}` : ''}${o.link ? ` · <a href="${esc(o.link)}" target="_blank" rel="noopener" data-stop>map ›</a>` : ''}</span>
+        <span class="bar"><i style="width:${Math.round((o.votes / max) * 100)}%"></i></span>
+        ${o.voters.length ? `<span class="who">${o.voters.map(esc).join(', ')}</span>` : ''}
+        ${canDel || (admin && p.tie.includes(o.id)) ? `<span class="oact">${admin && p.tie.includes(o.id) ? `<button class="btn sm primary" data-win="${o.id}" data-stop>Pick this one</button>` : ''}${canDel ? `<button class="btn sm ghost" data-del="${o.id}" data-stop>Remove</button>` : ''}</span>` : ''}
+      </div>`;
+    };
+    const mineName = p.options.find((o) => o.id === p.my_vote)?.name;
+    v.innerHTML = `<div class="panel"><div class="panel-h">${esc(p.title)}<span class="spacer"></span>${open ? '' : '<span class="sub">closed</span>'}</div>
+      <div class="panel-b">
+        ${open ? `<div class="poll-meta"><span class="c">WHERE DO WE GO?</span><span class="y">CLOSES ${esc(fmtShort(p.closes_at).toUpperCase())} ${fmtTime(p.closes_at)}</span></div>
+          <div class="poll-meta" style="padding-top:0">${mineName ? `<span class="g">YOUR VOTE: ${esc(mineName.toUpperCase())}</span>` : '<span class="m flash">TAP A PLACE TO VOTE</span>'}<span class="dim">${p.total_votes} OF ${p.eligible} VOTED</span></div>`
+        : `<div class="winner">${w ? `<div class="t">WE'RE GOING TO</div><div class="n">${esc(w.name.toUpperCase())}</div><div class="d">${w.place ? `${esc(w.place)} · ` : ''}${w.votes} of ${p.total_votes} vote${p.total_votes === 1 ? '' : 's'}</div>`
+          : p.tie.length ? `<div class="t">IT'S A TIE</div><div class="n">${p.options.filter((o) => p.tie.includes(o.id)).map((o) => esc(o.name.toUpperCase())).join(' / ')}</div><div class="d">${admin ? 'Pick the winner below, or reopen the vote' : 'The admin will pick one'}</div>`
+          : '<div class="t">NO VOTES</div>'}</div>`}
+        ${p.options.map(opt).join('') || '<p class="dim">No places yet. Be the first to suggest one.</p>'}
+        <div class="btn-row" style="margin-top:12px">
+          ${open ? '<button class="btn primary" id="psug">+ Suggest a place</button>' : ''}
+          <button class="btn" id="pshare">Share to WhatsApp</button>
+          ${admin && open ? '<button class="btn sm ghost" id="pedit">Change</button><button class="btn sm danger" id="pclose">Close now</button>' : ''}
+          ${admin && !open ? '<button class="btn sm ghost" id="preopen">Reopen</button><button class="btn sm ghost" id="pnew">+ New poll</button>' : ''}
+        </div>
+        ${open && left > 0 ? `<p class="tip">${left} haven't voted yet</p>` : ''}
+      </div></div>`;
+    const upd = (np) => { p = np; draw(); };
+    if (open) $$('.opt[data-o]', v).forEach((el) => (el.onclick = async (e) => {
+      if (e.target.closest('[data-stop]')) return;
+      const id = Number(el.dataset.o);
+      try { upd((await api('POST', `/api/polls/${p.id}/vote`, { option_id: id === p.my_vote ? null : id })).poll); toast(id === p.my_vote ? 'Vote taken back' : 'Voted'); } catch (err) { fail(err); }
+    }));
+    $$('[data-del]', v).forEach((b) => (b.onclick = async () => {
+      const o = p.options.find((x) => x.id === Number(b.dataset.del));
+      if (!confirm(`Remove ${o.name}${o.votes ? ` and its ${o.votes} vote${o.votes === 1 ? '' : 's'}` : ''}?`)) return;
+      try { upd((await api('DELETE', `/api/polls/${p.id}/options/${o.id}`)).poll); } catch (err) { fail(err); }
+    }));
+    $$('[data-win]', v).forEach((b) => (b.onclick = async () => {
+      try { upd((await api('POST', `/api/polls/${p.id}/winner`, { option_id: Number(b.dataset.win) })).poll); toast('Winner picked'); } catch (err) { fail(err); }
+    }));
+    const on = (id, fn) => { const b = $(id, v); if (b) b.onclick = fn; };
+    on('#psug', () => pollOptionForm(p, upd));
+    on('#pshare', () => window.open(`https://wa.me/?text=${encodeURIComponent(pollText(p))}`, '_blank'));
+    on('#pedit', () => pollForm(p, upd));
+    on('#preopen', () => pollForm(p, upd));
+    on('#pnew', () => pollForm(null, upd));
+    on('#pclose', async () => {
+      if (!confirm('Close the vote now?')) return;
+      try { upd((await api('POST', `/api/polls/${p.id}/close`)).poll); toast('Poll closed'); } catch (err) { fail(err); }
+    });
+  };
+  draw();
+}
+
 // ---------- your email (P180): for sharing the match videos on YouTube ----------
 function viewEmail() {
   const v = mount('news');
@@ -964,7 +1108,7 @@ async function viewNews() {
   const r = await loadNews();
   const seenBefore = newsSeen();
   const draw = () => {
-    v.innerHTML = `<div class="panel"><div class="panel-h">News<span class="spacer"></span><a class="btn sm" href="#/updates">What's new in the app ›</a> ${S.me.is_admin ? '<button class="btn sm primary" id="newpost">+ Announcement</button>' : ''}</div>
+    v.innerHTML = `<div class="panel"><div class="panel-h">News<span class="spacer"></span><a class="btn sm" href="#/poll">🍽 Poll</a> <a class="btn sm" href="#/updates">What's new in the app ›</a> ${S.me.is_admin ? '<button class="btn sm primary" id="newpost">+ Announcement</button>' : ''}</div>
       <div class="panel-b">${S.news.map((n) => newsItem(n, true)).join('') || '<div class="empty-state"><div class="ico">NO NEWS</div><p>Nothing announced yet.</p></div>'}</div></div>`;
     const np = $('#newpost', v);
     if (np) np.onclick = () => newsForm(null, reload);

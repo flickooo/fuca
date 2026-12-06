@@ -488,3 +488,27 @@ table.fm td.pts b { font-weight: normal; color: var(--ye); }
 .vidbtn { display: block; text-align: center; font-size: 24px; padding: 14px; }
 .teamphoto { display: block; width: 100%; height: auto; border: 2px solid var(--wh); }
 .newsphoto { display: block; max-width: 100%; max-height: 260px; margin-top: 6px; border: 1px solid var(--wh); }
+
+/* ---------- polls (P320) ---------- */
+.todo-item.g .tt b { color: var(--gr); }
+.poll-meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; padding: 2px 2px 8px; }
+.opt { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 8px 6px 10px; border-bottom: 2px dotted #223; }
+.opt.can { cursor: pointer; }
+.opt.can:hover { background: #002; }
+.opt .nm { color: var(--wh); text-transform: uppercase; font-size: 24px; overflow-wrap: anywhere; }
+.opt .ct { color: var(--ye); font-size: 24px; text-align: right; font-variant-numeric: tabular-nums; }
+.opt .info { grid-column: 1 / -1; color: var(--cy); font-size: 19px; overflow-wrap: anywhere; }
+.opt .info:empty { display: none; }
+.opt .bar { grid-column: 1 / -1; height: 12px; background: #111; position: relative; }
+.opt .bar i { position: absolute; inset: 0 auto 0 0; background: var(--cy); }
+.opt .who { grid-column: 1 / -1; color: var(--dim); font-size: 18px; }
+.opt .oact { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+.opt.mine { background: #0a0a2a; box-shadow: inset 4px 0 0 var(--gr); }
+.opt.mine .nm::before { content: "► "; color: var(--gr); }
+.opt.mine .bar i { background: var(--gr); }
+.opt.lead .ct::after { content: " ★"; color: var(--ye); }
+.winner { text-align: center; padding: 14px 8px 16px; background: var(--bl); margin-bottom: 12px; }
+.winner .t { color: var(--cy); font-size: 22px; }
+.winner .n { color: var(--ye); font-size: 46px; line-height: 1; transform: scaleY(1.15); margin: 6px 0 4px; overflow-wrap: anywhere; }
+.winner .d { color: var(--wh); font-size: 22px; }
+.tip { color: var(--ma); font-size: 19px; margin: 6px 2px 0; }

@@ -128,6 +128,33 @@ CREATE TABLE IF NOT EXISTS late_drops (
   PRIMARY KEY (match_id, player_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS news_ukey ON news(ukey) WHERE ukey IS NOT NULL;`);
+// polls (P320), e.g. where the half-season dinner is: anyone suggests places, one vote each
+db.exec(`CREATE TABLE IF NOT EXISTS polls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  closes_at TEXT NOT NULL,                    -- local time 'YYYY-MM-DDTHH:MM', like matches.starts_at
+  status TEXT NOT NULL DEFAULT 'open',        -- open | closed
+  winner_id INTEGER,                          -- poll_options.id; NULL = no votes or a tie the admin hasn't settled
+  created_by INTEGER REFERENCES players(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS poll_options (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  place TEXT NOT NULL DEFAULT '',
+  link TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  added_by INTEGER REFERENCES players(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS poll_votes (
+  poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+  player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+  option_id INTEGER NOT NULL REFERENCES poll_options(id) ON DELETE CASCADE,
+  at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  PRIMARY KEY (poll_id, player_id)
+);`);
 addCol('players', 'is_guest', 'INTEGER NOT NULL DEFAULT 0');
 addCol('players', 'is_spectator', 'INTEGER NOT NULL DEFAULT 0');
 addCol('sessions', 'elevated', 'INTEGER NOT NULL DEFAULT 0');
@@ -952,6 +979,12 @@ route('GET', '/api/todo', (req, res, { user }) => {
       if (done < r.to_rate) items.push({ type: 'rate', match_id: m.id, starts_at: m.starts_at, label, closes_at: r.closes_at, done, total: r.to_rate });
     }
   }
+  closeDuePolls();
+  const poll = db.prepare(`SELECT * FROM polls WHERE status='open' ORDER BY id DESC LIMIT 1`).get();
+  if (poll && !db.prepare('SELECT 1 FROM poll_votes WHERE poll_id=? AND player_id=?').get(poll.id, user.id)) {
+    const n = db.prepare('SELECT COUNT(*) AS n FROM poll_votes WHERE poll_id=?').get(poll.id).n;
+    items.push({ type: 'poll', poll_id: poll.id, title: poll.title, closes_at: poll.closes_at, count: n });
+  }
   for (const m of db.prepare(`SELECT * FROM matches WHERE status='upcoming' ORDER BY starts_at LIMIT 2`).all()) {
     const p = predInfo(m, user);
     if (p && !p.locked && !p.mine) items.push({ type: 'predict', match_id: m.id, starts_at: m.starts_at, closes_at: new Date(Date.parse(m.starts_at)).toISOString(), count: p.count });
@@ -1349,6 +1382,147 @@ route('DELETE', '/api/news/:id', (req, res, { user, params }) => {
   requireAdmin(user);
   db.prepare('DELETE FROM news WHERE id=?').run(Number(params.id));
   send(res, 200, { ok: true });
+});
+
+// ---------- polls (P320) ----------
+const LOCAL_DT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+const pollOptions = (pid) => db.prepare(`SELECT o.*, COUNT(v.player_id) AS votes FROM poll_options o
+  LEFT JOIN poll_votes v ON v.option_id=o.id WHERE o.poll_id=? GROUP BY o.id ORDER BY votes DESC, o.id`).all(pid);
+const pollLeaders = (pid) => {
+  const opts = pollOptions(pid);
+  return opts.length && opts[0].votes > 0 ? opts.filter((o) => o.votes === opts[0].votes) : [];
+};
+const announcePollWinner = (p) => {
+  const w = db.prepare('SELECT * FROM poll_options WHERE id=?').get(p.winner_id);
+  if (!w) return;
+  const n = db.prepare('SELECT COUNT(*) AS n FROM poll_votes WHERE poll_id=? AND option_id=?').get(p.id, w.id).n;
+  const total = db.prepare('SELECT COUNT(*) AS n FROM poll_votes WHERE poll_id=?').get(p.id).n;
+  db.prepare(`INSERT OR IGNORE INTO news(kind, title, body, ukey) VALUES('poll',?,?,?)`)
+    .run(`WE'RE GOING TO: ${w.name.toUpperCase()}`, `${p.title}${w.place ? ` · ${w.place}` : ''} · ${n} of ${total} vote${total === 1 ? '' : 's'}`, `pollres:${p.id}`);
+};
+const closePoll = (p) => {
+  const lead = pollLeaders(p.id);
+  const winner = lead.length === 1 ? lead[0].id : null;
+  db.prepare(`UPDATE polls SET status='closed', winner_id=? WHERE id=?`).run(winner, p.id);
+  if (winner) announcePollWinner({ ...p, winner_id: winner });
+};
+// open polls close by themselves at their closing time
+const closeDuePolls = () => {
+  for (const p of db.prepare(`SELECT * FROM polls WHERE status='open'`).all()) if (Date.parse(p.closes_at) <= Date.now()) closePoll(p);
+};
+try { closeDuePolls(); } catch (e) { console.error(e); }
+setInterval(() => { try { closeDuePolls(); } catch (e) { console.error(e); } }, 60e3);
+const pollDetail = (p, user) => {
+  const names = Object.fromEntries(db.prepare('SELECT id, name FROM players').all().map((r) => [r.id, r.name]));
+  const votes = db.prepare('SELECT player_id, option_id FROM poll_votes WHERE poll_id=? ORDER BY at').all(p.id);
+  const options = pollOptions(p.id).map((o) => ({
+    id: o.id, name: o.name, place: o.place, link: o.link, note: o.note, votes: o.votes,
+    added_by: o.added_by, added_by_name: names[o.added_by] || '',
+    voters: votes.filter((v) => v.option_id === o.id).map((v) => names[v.player_id] || '?'),
+  }));
+  const eligible = db.prepare('SELECT COUNT(*) AS n FROM players WHERE active=1 AND is_guest=0').get().n;
+  return {
+    id: p.id, title: p.title, closes_at: p.closes_at, status: p.status, winner_id: p.winner_id, created_at: p.created_at,
+    options, total_votes: votes.length, eligible,
+    my_vote: votes.find((v) => v.player_id === user.id)?.option_id || null,
+    tie: p.status === 'closed' && !p.winner_id ? pollLeaders(p.id).map((o) => o.id) : [],
+  };
+};
+const getPoll = (id) => {
+  closeDuePolls();
+  const p = db.prepare('SELECT * FROM polls WHERE id=?').get(Number(id));
+  if (!p) throw new HttpError(404, 'Poll not found');
+  return p;
+};
+const openPoll = (id) => { const p = getPoll(id); if (p.status !== 'open') bad('This poll is closed'); return p; };
+const pollTime = (v) => {
+  const s = String(v || '');
+  if (!LOCAL_DT.test(s) || Number.isNaN(Date.parse(s))) bad('Pick a closing date and time');
+  if (Date.parse(s) <= Date.now()) bad('The closing time must be in the future');
+  return s;
+};
+// the open poll, or else the latest one
+route('GET', '/api/polls/current', (req, res, { user }) => {
+  closeDuePolls();
+  const p = db.prepare(`SELECT * FROM polls ORDER BY status='open' DESC, id DESC LIMIT 1`).get();
+  send(res, 200, { poll: p ? pollDetail(p, user) : null });
+});
+route('POST', '/api/polls', (req, res, { user, body }) => {
+  requireAdmin(user);
+  closeDuePolls();
+  if (db.prepare(`SELECT 1 FROM polls WHERE status='open'`).get()) bad('Close the current poll first');
+  const title = String(body.title || '').trim().slice(0, 60);
+  if (!title) bad('Give the poll a title');
+  const r = db.prepare('INSERT INTO polls(title, closes_at, created_by) VALUES(?,?,?)').run(title, pollTime(body.closes_at), user.id);
+  const id = Number(r.lastInsertRowid);
+  db.prepare(`INSERT OR IGNORE INTO news(kind, title, body, ukey, created_by) VALUES('poll',?,?,?,?)`)
+    .run(`🍽 POLL: ${title.toUpperCase()}`, 'Suggest a place and vote where we go.', `poll:${id}`, user.id);
+  send(res, 201, { poll: pollDetail(getPoll(id), user) });
+});
+// admin: change title / closing time; on a closed poll a new closing time reopens it
+route('PUT', '/api/polls/:id', (req, res, { user, body, params }) => {
+  requireAdmin(user);
+  const p = getPoll(params.id);
+  const title = body.title != null ? String(body.title).trim().slice(0, 60) || p.title : p.title;
+  const closes = body.closes_at != null ? pollTime(body.closes_at) : p.closes_at;
+  if (p.status === 'closed' && db.prepare(`SELECT 1 FROM polls WHERE status='open' AND id<>?`).get(p.id)) bad('Another poll is open');
+  db.prepare(`UPDATE polls SET title=?, closes_at=?, status='open', winner_id=NULL WHERE id=?`).run(title, closes, p.id);
+  db.prepare('DELETE FROM news WHERE ukey=?').run(`pollres:${p.id}`);
+  send(res, 200, { poll: pollDetail(getPoll(p.id), user) });
+});
+route('POST', '/api/polls/:id/close', (req, res, { user, params }) => {
+  requireAdmin(user);
+  closePoll(openPoll(params.id));
+  send(res, 200, { poll: pollDetail(getPoll(params.id), user) });
+});
+// admin settles a tie
+route('POST', '/api/polls/:id/winner', (req, res, { user, body, params }) => {
+  requireAdmin(user);
+  const p = getPoll(params.id);
+  if (p.status !== 'closed') bad('Close the poll first');
+  const o = db.prepare('SELECT id FROM poll_options WHERE id=? AND poll_id=?').get(Number(body.option_id), p.id);
+  if (!o) bad('Pick one of the places');
+  db.prepare('UPDATE polls SET winner_id=? WHERE id=?').run(o.id, p.id);
+  db.prepare('DELETE FROM news WHERE ukey=?').run(`pollres:${p.id}`);
+  announcePollWinner({ ...p, winner_id: o.id });
+  send(res, 200, { poll: pollDetail(getPoll(p.id), user) });
+});
+route('POST', '/api/polls/:id/options', (req, res, { user, body, params }) => {
+  const p = openPoll(params.id);
+  const name = String(body.name || '').trim().slice(0, 50);
+  if (!name) bad('Give the place a name');
+  const dup = db.prepare('SELECT name FROM poll_options WHERE poll_id=? AND lower(name)=lower(?)').get(p.id, name);
+  if (dup) bad(`${dup.name} is already on the list`);
+  let link = String(body.link || '').trim().slice(0, 300);
+  if (link && !/^https?:\/\//i.test(link)) link = 'https://' + link;
+  const r = db.prepare('INSERT INTO poll_options(poll_id, name, place, link, note, added_by) VALUES(?,?,?,?,?,?)')
+    .run(p.id, name, String(body.place || '').trim().slice(0, 60), link, String(body.note || '').trim().slice(0, 120), user.id);
+  if (body.vote) db.prepare(`INSERT INTO poll_votes(poll_id, player_id, option_id) VALUES(?,?,?)
+    ON CONFLICT(poll_id, player_id) DO UPDATE SET option_id=excluded.option_id, at=excluded.at`).run(p.id, user.id, Number(r.lastInsertRowid));
+  send(res, 201, { poll: pollDetail(getPoll(p.id), user) });
+});
+// the person who added a place, or an admin, can remove it (its votes go with it)
+route('DELETE', '/api/polls/:id/options/:oid', (req, res, { user, params }) => {
+  const p = getPoll(params.id);
+  const o = db.prepare('SELECT * FROM poll_options WHERE id=? AND poll_id=?').get(Number(params.oid), p.id);
+  if (!o) throw new HttpError(404, 'Not found');
+  if (!user.is_admin && (o.added_by !== user.id || p.status !== 'open')) throw new HttpError(403, 'Only the person who added it or an admin can remove it');
+  db.prepare('DELETE FROM poll_votes WHERE option_id=?').run(o.id);
+  db.prepare('DELETE FROM poll_options WHERE id=?').run(o.id);
+  if (p.winner_id === o.id) { db.prepare('UPDATE polls SET winner_id=NULL WHERE id=?').run(p.id); db.prepare('DELETE FROM news WHERE ukey=?').run(`pollres:${p.id}`); }
+  send(res, 200, { poll: pollDetail(getPoll(p.id), user) });
+});
+// one vote each; option_id null takes the vote back
+route('POST', '/api/polls/:id/vote', (req, res, { user, body, params }) => {
+  const p = openPoll(params.id);
+  if (body.option_id == null) db.prepare('DELETE FROM poll_votes WHERE poll_id=? AND player_id=?').run(p.id, user.id);
+  else {
+    const o = db.prepare('SELECT id FROM poll_options WHERE id=? AND poll_id=?').get(Number(body.option_id), p.id);
+    if (!o) bad('That place is no longer on the list');
+    db.prepare(`INSERT INTO poll_votes(poll_id, player_id, option_id) VALUES(?,?,?)
+      ON CONFLICT(poll_id, player_id) DO UPDATE SET option_id=excluded.option_id, at=excluded.at`).run(p.id, user.id, o.id);
+  }
+  send(res, 200, { poll: pollDetail(getPoll(p.id), user) });
 });
 
 const predictorTable = () => {
