@@ -745,3 +745,47 @@ tr.divider td { white-space: normal; }
 .sq-p .x { flex: none; background: none; border: 0; color: var(--ma); font-size: 22px; cursor: pointer; min-width: 44px; min-height: 44px; padding: 0; margin: -7px 0; }
 .ls-ftnote { text-align: right; font-size: 17px; margin: 6px 0 0; }
 .td2-r .tt small { display: block; font-size: 17px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; line-height: 1.1; }
+
+/* v32 home: Home (P100) and Match (P302) are separate pages */
+.titleband a.dh { text-decoration: none; }
+/* next-match teaser: one tappable row with a yellow bar */
+.nxt { display: flex; align-items: center; gap: 8px; min-height: 48px; margin-bottom: 14px; padding: 4px 8px 6px 12px; background: #0a0a2a; color: var(--wh); text-decoration: none; box-shadow: inset 4px 0 0 var(--ye); text-transform: uppercase; }
+.nxt .nx-b { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.nxt .nx-l { color: var(--ye); font-size: 18px; }
+.nxt .nx-1 { font-size: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nxt .nx-2 { font-size: 19px; color: var(--cy); }
+.nxt .go { flex: none; color: var(--ye); font-size: 30px; }
+a.nxt:active { background: var(--ye); color: var(--bk); }
+.lr-all { display: flex; align-items: center; justify-content: flex-end; min-height: 44px; padding: 0 8px; color: var(--cy); text-decoration: none; text-transform: uppercase; font-size: 20px; }
+/* admin alerts folded under one row (standalone, not inside the match card) */
+.adm.homealr { margin: 0 0 14px; border-top: 0; }
+.adm.homealr .nb { font-size: 17px; }
+/* poll teaser */
+.pollrow { display: flex; align-items: center; gap: 8px; min-height: 48px; margin-bottom: 14px; padding: 2px 8px; background: #0a0a2a; color: var(--wh); text-decoration: none; box-shadow: inset 4px 0 0 var(--gr); text-transform: uppercase; }
+.pollrow .lb { flex: none; color: var(--gr); font-size: 21px; }
+.pollrow .hl { flex: 1; min-width: 0; font-size: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pollrow .hl small { display: block; font-size: 17px; color: var(--dim); }
+.pollrow .go { flex: none; color: var(--ye); font-size: 22px; }
+/* THIS SEASON */
+.season { margin-bottom: 14px; }
+.ss-top { padding: 2px 0; }
+.ss-r { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 8px; border-top: 1px dotted #223; color: var(--wh); text-decoration: none; text-transform: uppercase; font-size: 21px; }
+.ss-r:first-child { border-top: 0; }
+.ss-r .rk { flex: none; width: 22px; color: var(--ye); }
+.ss-r .nm { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ss-r b { font-weight: normal; color: var(--ye); font-size: 24px; }
+.ss-r .u { font-size: 17px; color: var(--dim); }
+.ss-r.me { background: var(--bl); }
+.ss-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 6px 0 0; }
+.ss-t { color: var(--wh); text-decoration: none; display: grid; grid-template-columns: 1fr auto; align-items: center; min-height: 52px; padding: 2px 8px; background: #0a0a2a; text-transform: uppercase; min-width: 0; }
+.ss-t .ss-l { grid-column: 1 / -1; font-size: 16px; color: var(--cy); }
+.ss-t .ss-n { min-width: 0; font-size: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ss-t .ss-v { font-weight: normal; color: var(--ye); font-size: 24px; padding-left: 4px; }
+/* news feed on Home */
+.homenews { margin-bottom: 14px; }
+.homenews .ph2 .nb { font-size: 17px; }
+.hn-b { padding: 0 6px; }
+/* Match page: teams link */
+.nx-teams { margin-bottom: 14px; }
+.nx-tb { padding: 8px; }
+.nx-tb .btn { min-height: 44px; }

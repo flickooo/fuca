@@ -107,16 +107,19 @@ async function loadMatches() {
 
 // ---------- shell ----------
 const TABS = [
-  { id: 'match', label: 'Match', page: 302, key: 'red' }, { id: 'tactics', label: 'Teams', page: 303, key: 'green' },
-  { id: 'fixtures', label: 'Results', page: 304, key: 'yellow' }, { id: 'stats', label: 'Table', page: 305, key: 'cyan' },
+  { id: 'home', label: 'Home', page: 100, key: 'red' }, { id: 'match', label: 'Match', page: 302, key: 'green' },
+  { id: 'tactics', label: 'Teams', page: 303, key: 'yellow' }, { id: 'stats', label: 'Table', page: 305, key: 'cyan' },
   { id: 'admin', label: 'Admin', page: 399, key: 'magenta', admin: true },
 ];
+// pages without their own tab light up the tab they belong to
+const TAB_OF = { news: 'home', poll: 'home', updates: 'home', email: 'home', fixtures: 'stats', player: 'stats', live: 'match', rate: 'match' };
 function shell(active) {
   const me = S.me;
+  active = TAB_OF[active] || active;
   return `
   <header class="topbar">
-    <div class="pageline"><span class="w">P${location.hash.startsWith('#/news') ? 101 : location.hash.startsWith('#/poll') ? 320 : location.hash.startsWith('#/updates') ? 190 : location.hash.startsWith('#/email') ? 180 : location.hash.startsWith('#/rate') ? 312 : location.hash.startsWith('#/live') ? 310 : location.hash.startsWith('#/player') ? 306 : (TABS.find((t) => t.id === active) || TABS[0]).page}</span><span class="c">FUDBAL</span><span class="y clock">${clockText()}</span></div>
-    <div class="titleband"><span class="dh">FUDBAL TEXT</span><span class="who"><span class="c hide-sm">${esc(me.name.toUpperCase())}</span>${me.is_spectator ? ' <span class="c">👀</span>' : ''}${me.is_admin ? ' <span class="m">ADMIN</span>' : me.admin_account ? ' <button class="linkbtn m" id="adminpin">[ADMIN]</button>' : ''} <a class="linkbtn newslink" id="newslink" href="#/news">[NEWS${S.newsUnread ? ` <span class="nb">${S.newsUnread}</span>` : ''}]</a> <button class="linkbtn" id="logout">[EXIT]</button></span></div>
+    <div class="pageline"><span class="w">P${location.hash.startsWith('#/news') ? 101 : location.hash.startsWith('#/poll') ? 320 : location.hash.startsWith('#/updates') ? 190 : location.hash.startsWith('#/email') ? 180 : location.hash.startsWith('#/rate') ? 312 : location.hash.startsWith('#/live') ? 310 : location.hash.startsWith('#/player') ? 306 : location.hash.startsWith('#/fixtures') ? 304 : (TABS.find((t) => t.id === active) || TABS[0]).page}</span><span class="c">FUDBAL</span><span class="y clock">${clockText()}</span></div>
+    <div class="titleband"><a class="dh" href="#/home">FUDBAL TEXT</a><span class="who"><span class="c hide-sm">${esc(me.name.toUpperCase())}</span>${me.is_spectator ? ' <span class="c">👀</span>' : ''}${me.is_admin ? ' <span class="m">ADMIN</span>' : me.admin_account ? ' <button class="linkbtn m" id="adminpin">[ADMIN]</button>' : ''} <a class="linkbtn newslink" id="newslink" href="#/news">[NEWS${S.newsUnread ? ` <span class="nb">${S.newsUnread}</span>` : ''}]</a> <button class="linkbtn" id="logout">[EXIT]</button></span></div>
   </header>
   <main id="view"></main>
   <nav class="tabs fastext">${TABS.filter((t) => !t.admin || me.is_admin).map((t) =>
@@ -155,9 +158,10 @@ async function route() {
   if (!S.me) return renderLogin();
   S.lastHash = location.hash;
   const seq = S.routeSeq = (S.routeSeq || 0) + 1;
-  const [, page = 'match', arg, arg2] = (location.hash || '#/match').split('/');
+  const [, page = 'home', arg, arg2] = (location.hash || '#/home').split('/');
   try {
-    if (page === 'match') await viewMatch(arg ? Number(arg) : null, arg2);
+    if (page === 'home') await viewHome(mount('home'));
+    else if (page === 'match') await viewMatch(arg ? Number(arg) : null, arg2);
     else if (page === 'tactics') await viewTactics(arg ? Number(arg) : null);
     else if (page === 'live' && arg) await viewLive(Number(arg));
     else if (page === 'player' && arg) await viewProfile(Number(arg));
@@ -169,13 +173,13 @@ async function route() {
     else if (page === 'fixtures') await viewFixtures();
     else if (page === 'stats') await viewStats();
     else if (page === 'admin' && S.me.is_admin) await viewAdmin(arg || 'squad', arg2);
-    else location.hash = '#/match';
+    else location.hash = '#/home';
   } catch (e) {
     if (!S.me) return;
     fail(e);
     if (seq !== S.routeSeq) return;   // the user already went to another page
     // don't leave a blank screen once the toast fades: show what went wrong + a retry button
-    const v = $('#view') || mount(TABS.some((t) => t.id === page) ? page : 'match');
+    const v = $('#view') || mount(TABS.some((t) => t.id === page) ? page : 'home');
     v.innerHTML = `<div class="panel"><div class="panel-h">Error</div><div class="empty-state"><div class="ico">PAGE NOT LOADED</div>
       <p>Couldn't load this page.<br><span class="dim">${esc(e.message)}</span></p><button class="btn primary" id="retry">RETRY</button></div></div>`;
     $('#retry', v).onclick = () => route();
@@ -288,10 +292,11 @@ function squadRows(m) {
   ${none.length ? div('No reply', none.length) + none.map((p) => row(p.id, 'none')).join('') : ''}`;
 }
 
-// ---------- home page (P302 without an id) ----------
+// ---------- Match page (P302 without an id): next-match card, squad ----------
 const DAYS_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 // UI state of the home page, kept across re-renders (open groups, manage mode, admin strip)
-S.home = { manage: false, groups: {}, adm: (() => { try { return sessionStorage.getItem('fm_adm') === '1'; } catch { return false; } })() };
+const ssFlag = (k) => { try { return sessionStorage.getItem(k) === '1'; } catch { return false; } };
+S.home = { manage: false, groups: {}, adm: ssFlag('fm_adm'), alr: ssFlag('fm_alr') };
 
 // My status line + IN / OUT / WATCH buttons (+ keeper choice, clear reply). Used on home and on the match page.
 function choiceHtml(m) {
@@ -363,22 +368,22 @@ function bindMatch(v, m, render) {
   $$('[data-act="share"]', v).forEach((b) => (b.onclick = () => shareMatch(m)));
 }
 
-// Admin strip: how many things want attention (unsent alerts + no-reply / not-rated lists)
+// Admin alerts count (Home): unsent alerts + no-reply / not-rated lists
 const alertCount = (x) => (!x ? 0 : matchAlerts(x).filter((a) => !wasSent(a.key)).length
   + (x.status === 'upcoming' && noReply(x).length ? 1 : 0) + (x.status === 'played' && x.ratings?.open && x.ratings.not_rated?.length ? 1 : 0));
-function admStrip(m, lm) {
-  const n = alertCount(m) + alertCount(lm), open = S.home.adm;
-  return `<div class="adm ${open ? 'open' : ''}"><button class="adm-t">⚙ Admin<span class="spacer"></span>${n ? `<span class="nb">${n} alert${n > 1 ? 's' : ''}</span>` : ''}<span class="arr">${open ? '▾' : '▸'}</span></button>
-    <div class="adm-b">${m ? `<div class="adm-grid">
+// Admin strip at the bottom of the match card (the WhatsApp alerts live on Home)
+function admStrip(m) {
+  const open = S.home.adm;
+  return `<div class="adm ${open ? 'open' : ''}"><button class="adm-t">⚙ Admin<span class="spacer"></span><span class="arr">${open ? '▾' : '▸'}</span></button>
+    <div class="adm-b"><div class="adm-grid">
       <a class="btn primary" href="#/tactics/${m.id}">${m.lineup_published ? 'View line-up ›' : 'Pick teams ›'}</a>
       <button class="btn" data-act="share">Share to WhatsApp</button>
       <a class="btn ghost" href="#/admin/matches/${m.id}">Edit match</a>
-      <button class="btn ghost" data-act="guest">+ Guest</button></div>` : ''}
-      ${m ? `<div class="adm-al" data-al="m">${alertsHtml(m)}</div>` : ''}${lm ? `<div class="adm-al" data-al="l">${alertsHtml(lm)}</div>` : ''}</div></div>`;
+      <button class="btn ghost" data-act="guest">+ Guest</button></div></div></div>`;
 }
 
 // Next-match card (the only yellow block on home). Compact while the game is live.
-function matchCardHtml(m, lm) {
+function matchCardHtml(m) {
   const L = squadLists(m), d = dt(m.starts_at);
   const day0 = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((day0(d) - day0(new Date())) / 864e5);
@@ -409,7 +414,7 @@ function matchCardHtml(m, lm) {
       ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}
       ${live}
       ${choiceHtml(m)}
-      ${S.me.is_admin ? admStrip(m, lm) : ''}
+      ${S.me.is_admin ? admStrip(m) : ''}
     </div></section>`;
 }
 
@@ -453,14 +458,8 @@ function lastResultHtml(m) {
     <div class="lr-score"><span class="ta">${esc(m.team_a_name)}</span><span class="s">${m.score_a ?? 0}-${m.score_b ?? 0}</span><span class="tb">${esc(m.team_b_name)}</span></div>
     ${m.goals.length ? `<div class="lr-goals"><div class="A">${side('A')}</div><div class="B">${side('B')}</div></div>` : ''}
     ${motm}
-    <div class="lr-links" style="grid-template-columns:repeat(${links.length},1fr)">${links.join('')}</div></section>`;
-}
-
-// One-line news link
-function newsLine() {
-  const n = (S.news || [])[0];
-  if (!n) return '';
-  return `<a class="newsline" href="#/news"><span class="lb">News${S.newsUnread ? ` · <span class="nb">${S.newsUnread}</span>` : ''}</span><span class="hl">${esc(n.title)}</span><span class="go">›</span></a>`;
+    <div class="lr-links" style="grid-template-columns:repeat(${links.length},1fr)">${links.join('')}</div>
+    <a class="lr-all" href="#/fixtures">All results ›</a></section>`;
 }
 
 // Squad on home: two-column IN list + collapsible groups; admins can switch to manage mode
@@ -509,27 +508,52 @@ function squadBlock(m) {
 }
 
 let homeTimer = null;
-async function viewHome(v) {
+// while the next game is live, refresh it every 15 s (home and match page)
+function liveRefresh(v, seq, getM, setM) {
+  clearTimeout(homeTimer);
+  const tick = async () => {
+    const m = getM();
+    if (!v.isConnected || seq !== S.routeSeq || !m || m.status !== 'upcoming' || !m.clock_started) return;
+    try { setM((await api('GET', `/api/matches/${m.id}`)).match); } catch {}
+    homeTimer = setTimeout(tick, 15000);
+  };
+  if (getM()?.clock_started) homeTimer = setTimeout(tick, 15000);
+}
+
+// Prediction stepper (match page + match detail)
+function bindPred(v, m, render) {
+  const pf = $('#predf', v);
+  if (!pf) return;
+  const val = (k) => Number(pf.dataset[k]);
+  const show = () => { $('#pa', v).textContent = val('a'); $('#pb', v).textContent = val('b'); };
+  $$('[data-step]', pf).forEach((b) => (b.onclick = () => { const [k, d] = b.dataset.step.split(':'); pf.dataset[k] = Math.max(0, Math.min(30, val(k) + Number(d))); show(); }));
+  $('#predsave', v).onclick = async () => {
+    try { const r = await api('POST', `/api/matches/${m.id}/prediction`, { a: val('a'), b: val('b') }); toast('Prediction saved'); render(r.match); } catch (e) { fail(e); }
+  };
+  const clr = $('#predclear', v);
+  if (clr) clr.onclick = async () => { try { const r = await api('POST', `/api/matches/${m.id}/prediction`, { clear: true }); render(r.match); } catch (e) { fail(e); } };
+}
+
+// ---------- Match page (P302 without an id): the next match only ----------
+async function viewNext(v) {
   const seq = S.routeSeq, H = S.home;
-  let todo = [];
-  const loadTodo = () => api('GET', '/api/todo').then((r) => (todo = r.items)).catch(() => {});
-  await Promise.all([loadPlayers(), loadMatches(), loadTodo()]);
-  const get = (id) => (id ? api('GET', `/api/matches/${id}`).then((r) => r.match) : null);
-  let [m, lm] = await Promise.all([get(S.nextId), S.lastId && S.lastId !== S.nextId ? get(S.lastId).catch(() => null) : null, loadNews().catch(() => {})]);
-  const setM = (nm) => { m = nm; draw(); loadTodo().then(draw); };
+  await Promise.all([loadPlayers(), loadMatches()]);
+  let m = S.nextId ? (await api('GET', `/api/matches/${S.nextId}`)).match : null;
+  const setM = (nm) => { m = nm; draw(); };
   const draw = () => {
     if (!v.isConnected || seq !== S.routeSeq) return;
-    const liveNow = m && m.status === 'upcoming' && m.clock_started;
-    const td = todoHtml(todo.filter((t) => !(m && t.match_id === m.id && ((t.type === 'predict' && m.predictions?.mine) || (t.type === 'reply' && m.my_status)))));
-    const last = lm ? lastResultHtml(lm) : '';
-    v.innerHTML = m
-      ? `${liveNow ? liveTopHtml(m) : ''}${matchCardHtml(m, lm)}${td}${last}${newsLine()}${squadBlock(m)}`
-      : `${td}${last}${newsLine()}<section class="mcard"><div class="mcard-h">Next match</div><div class="mcard-b"><div class="empty-state"><div class="ico">NO MATCH</div>
-        <p>No match scheduled yet.</p>${S.me.is_admin ? '<a class="btn primary" href="#/admin/matches/new">Schedule a match</a>' : '<p>Ask an admin to create one.</p>'}</div>
-        ${S.me.is_admin && alertCount(lm) ? admStrip(null, lm) : ''}</div></section>`;
-    if (m) bindMatch(v, m, setM);
-    if (lm) bindPhoto(v, lm, (nl) => { lm = nl; draw(); });
-    $$('.adm-al', v).forEach((el) => bindAlerts(el, el.dataset.al === 'm' ? m : lm, draw));
+    if (!m) {
+      v.innerHTML = `<section class="mcard"><div class="mcard-h">Next match</div><div class="mcard-b"><div class="empty-state"><div class="ico">NO MATCH</div>
+        <p>No match scheduled yet.</p>${S.me.is_admin ? '<a class="btn primary" href="#/admin/matches/new">Schedule a match</a>' : '<p>Ask an admin to create one.</p>'}</div></div></section>`;
+      return;
+    }
+    const liveNow = m.status === 'upcoming' && m.clock_started;
+    const teams = `<section class="nx-teams"><div class="ph2">Teams<span class="spacer"></span><span class="sub">${m.lineup_published ? 'published' : 'not picked yet'}</span></div>
+      <div class="nx-tb">${m.lineup_published ? `<a class="btn" href="#/tactics/${m.id}">View line-up ›</a>`
+        : S.me.is_admin ? `<a class="btn primary" href="#/tactics/${m.id}">Pick teams ›</a>` : '<span class="muted">The manager hasn\'t announced the teams yet.</span>'}</div></section>`;
+    v.innerHTML = `${liveNow ? liveTopHtml(m) : ''}${matchCardHtml(m)}${teams}${m.predictions && !m.predictions.locked ? predHtml(m) : ''}${squadBlock(m)}`;
+    bindMatch(v, m, setM);
+    bindPred(v, m, setM);
     const at = $('.adm-t', v);
     if (at) at.onclick = () => {
       H.adm = at.parentElement.classList.toggle('open');
@@ -548,27 +572,101 @@ async function viewHome(v) {
       const a = m.attendance.find((x) => x.player_id === Number(b.dataset.guest));
       toast(`${S.pmap[b.dataset.guest]?.name || 'Guest'} · guest${a?.invited_by ? ` of ${S.pmap[a.invited_by]?.name || '?'}` : ''}`);
     }));
-    const rq = $('[data-todo="reply"]', v);
-    if (rq) rq.onclick = () => {
-      const card = $('.mcard', v);
-      ($('.choice3', v) || card)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      if (card) { card.classList.remove('focus'); void card.offsetWidth; card.classList.add('focus'); }
+  };
+  draw();
+  liveRefresh(v, seq, () => m, setM);
+}
+
+// ---------- Home (P100): to-do, next match teaser, last result, alerts, season, news ----------
+// one tappable row that sends you to the Match page
+function teaserHtml(m) {
+  if (!m) return `<${S.me.is_admin ? 'a href="#/admin/matches/new"' : 'div'} class="nxt"><span class="nx-b"><span class="nx-l">Next match</span>
+    <span class="nx-1">No match scheduled</span>${S.me.is_admin ? '<span class="nx-2 y">Schedule a match ›</span>' : ''}</span>${S.me.is_admin ? '<span class="go">›</span>' : ''}</${S.me.is_admin ? 'a' : 'div'}>`;
+  const L = squadLists(m), st = m.my_status, mine = L.byPid[S.me.id];
+  const day0 = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((day0(dt(m.starts_at)) - day0(new Date())) / 864e5);
+  const sub = m.clock_started ? 'live' : days < 0 ? '' : days === 0 ? 'today' : days === 1 ? 'tomorrow' : `in ${days} days`;
+  const me = S.me.is_spectator ? (st === 'watch' ? '<span class="c">👀 Watching</span>' : '<span class="c">👀 Spectator</span>')
+    : !st ? (m.clock_started ? '' : '<span class="y">You haven\'t replied</span>')
+    : mine?.reserve ? `<span class="y">Waiting list #${L.res.findIndex((a) => a.player_id === S.me.id) + 1}</span>`
+    : st === 'in' ? '<span class="g">You\'re in</span>' : st === 'watch' ? '<span class="c">👀 Watching</span>' : '<span class="r">You\'re out</span>';
+  const lo = Date.parse(m.live_opens_at);
+  const live = m.clock_started ? '<span class="r"><span class="flash">●</span> Live now</span>'
+    : m.live_open ? '<span class="r">● Live score is open</span>'
+    : days === 0 && lo > Date.now() ? `<span class="dim">Live score opens ${fmtTime(m.live_opens_at)}</span>` : '';
+  const bits = [`${L.ins.length}/${m.capacity} in`, L.res.length ? `${L.res.length} waiting` : '', me].filter(Boolean).join(' · ');
+  return `<a class="nxt" href="#/match"><span class="nx-b"><span class="nx-l">Next match${sub ? ` · ${sub}` : ''}</span>
+    <span class="nx-1">${fmtShort(m.starts_at)} · <span class="y">${fmtTime(m.starts_at)}</span> · ${esc(m.location || 'Location TBA')}</span>
+    <span class="nx-2">${bits}</span>${live ? `<span class="nx-2">${live}</span>` : ''}</span><span class="go">›</span></a>`;
+}
+
+// "THIS SEASON": top 3 of the table + leaders, from /api/stats
+function seasonHtml(st) {
+  const rows = (st?.players || []).filter((p) => p.played > 0);
+  if (!rows.length) return '';
+  const top = [...rows].sort((a, b) => b.points - a.points || a.name.localeCompare(b.name)).slice(0, 3);
+  // leader of one stat (ties: first + "+n")
+  const lead = (key, min = 1, filter = () => true) => {
+    const list = rows.filter((p) => filter(p) && p[key] != null && p[key] >= min).sort((a, b) => b[key] - a[key] || a.name.localeCompare(b.name));
+    if (!list.length) return null;
+    const tied = list.filter((p) => p[key] === list[0][key]).length - 1;
+    return { p: list[0], v: list[0][key], more: tied };
+  };
+  const tile = (ico, label, x, fmt = (v) => v) => (x ? `<a class="ss-t" href="#/player/${x.p.id}"><span class="ss-l">${ico} ${label}</span>
+    <span class="ss-n">${esc(shortName(x.p.name))}${x.more ? ` <span class="dim">+${x.more}</span>` : ''}</span><b class="ss-v">${fmt(x.v)}</b></a>` : '');
+  const tiles = [
+    tile('⚽', 'Top scorer', lead('goals')), tile('🅰', 'Assists', lead('assists')),
+    tile('★', 'MOTM', lead('motm')), tile('⭐', 'Best rated', lead('rtg', 0, (p) => p.rated >= 3), (v) => v.toFixed(1)),
+  ].filter(Boolean);
+  return `<section class="season"><div class="ph2">This season<span class="spacer"></span><span class="sub">${st.total_played} played</span><a class="btn sm" href="#/stats">Table ›</a></div>
+    <div class="ss-top">${top.map((p, i) => `<a class="ss-r ${p.id === S.me.id ? 'me' : ''}" href="#/player/${p.id}"><span class="rk">${i + 1}</span><span class="nm">${esc(p.name)}</span><b>${fmtPts(p.points)}</b><span class="u">pts</span></a>`).join('')}</div>
+    ${tiles.length ? `<div class="ss-grid">${tiles.join('')}</div>` : ''}</section>`;
+}
+
+function pollTeaser(p) {
+  if (!p || p.status !== 'open') return '';
+  return `<a class="pollrow" href="#/poll"><span class="lb">🍽 Poll</span><span class="hl">${esc(p.title)}<small>${p.total_votes} voted</small></span>
+    <span class="go">${p.my_vote ? 'See ›' : 'Vote ›'}</span></a>`;
+}
+
+async function viewHome(v) {
+  const seq = S.routeSeq, H = S.home;
+  let todo = [], stats = null, poll = null;
+  const loadTodo = () => api('GET', '/api/todo').then((r) => (todo = r.items)).catch(() => {});
+  await Promise.all([loadPlayers(), loadMatches(), loadTodo(),
+    api('GET', '/api/stats').then((r) => (stats = r)).catch(() => {}),
+    api('GET', '/api/polls/current').then((r) => (poll = r.poll)).catch(() => {})]);
+  const get = (id) => (id ? api('GET', `/api/matches/${id}`).then((r) => r.match) : null);
+  let [m, lm] = await Promise.all([get(S.nextId), S.lastId && S.lastId !== S.nextId ? get(S.lastId).catch(() => null) : null, loadNews().catch(() => {})]);
+  const draw = () => {
+    if (!v.isConnected || seq !== S.routeSeq) return;
+    const liveNow = m && m.status === 'upcoming' && m.clock_started;
+    const td = todoHtml(todo.filter((t) => !(m && t.match_id === m.id && ((t.type === 'predict' && m.predictions?.mine) || (t.type === 'reply' && m.my_status)))));
+    // admin alerts for the next and the last match, folded under one row
+    const al = S.me.is_admin ? [[m, 'm'], [lm, 'l']].filter(([x]) => x).map(([x, k]) => [alertsHtml(x), k]).filter(([h]) => h) : [];
+    const n = alertCount(m) + alertCount(lm);
+    const alerts = al.length ? `<div class="adm homealr ${H.alr ? 'open' : ''}"><button class="adm-t">📣 Alerts${n ? ` (${n})` : ''}<span class="spacer"></span>${n ? '<span class="nb">NEW</span>' : ''}<span class="arr">${H.alr ? '▾' : '▸'}</span></button>
+      <div class="adm-b">${al.map(([h, k]) => `<div class="adm-al" data-al="${k}">${h}</div>`).join('')}</div></div>` : '';
+    const news = (S.news || []).slice(0, 5);
+    const newsHtml = news.length ? `<section class="homenews"><div class="ph2">News${S.newsUnread ? ` <span class="nb">${S.newsUnread} NEW</span>` : ''}<span class="spacer"></span><a class="btn sm" href="#/news">All news ›</a></div>
+      <div class="hn-b">${news.map((x) => newsItem(x, false)).join('')}</div></section>` : '';
+    v.innerHTML = `${liveNow ? liveTopHtml(m) : ''}${td}${teaserHtml(m)}${lm ? lastResultHtml(lm) : ''}${alerts}${pollTeaser(poll)}${seasonHtml(stats)}${newsHtml}`;
+    if (lm) bindPhoto(v, lm, (nl) => { lm = nl; draw(); });
+    $$('.adm-al', v).forEach((el) => bindAlerts(el, el.dataset.al === 'm' ? m : lm, draw));
+    const at = $('.adm-t', v);
+    if (at) at.onclick = () => {
+      H.alr = at.parentElement.classList.toggle('open');
+      $('.arr', at).textContent = H.alr ? '▾' : '▸';
+      try { sessionStorage.setItem('fm_alr', H.alr ? '1' : '0'); } catch {}
     };
   };
   draw();
-  // while the game is live, refresh the score like the live page does
-  clearTimeout(homeTimer);
-  const tick = async () => {
-    if (!v.isConnected || seq !== S.routeSeq || !m || m.status !== 'upcoming' || !m.clock_started) return;
-    try { m = await get(m.id); draw(); } catch {}
-    homeTimer = setTimeout(tick, 15000);
-  };
-  if (m && m.clock_started) homeTimer = setTimeout(tick, 15000);
+  liveRefresh(v, seq, () => m, (nm) => { m = nm; draw(); });
 }
 
 async function viewMatch(id, focus) {
   const v = mount('match');
-  if (!id) return viewHome(v);
+  if (!id) return viewNext(v);
   await Promise.all([loadPlayers(), loadMatches()]);
   const [{ match: m }] = await Promise.all([api('GET', `/api/matches/${id}`), loadNews().catch(() => {})]);
   const render = (m) => {
@@ -609,17 +707,7 @@ async function viewMatch(id, focus) {
       </div>
     </div>`;
     bindMatch(v, m, render);
-    const pf = $('#predf', v);
-    if (pf) {
-      const val = (k) => Number(pf.dataset[k]);
-      const show = () => { $('#pa', v).textContent = val('a'); $('#pb', v).textContent = val('b'); };
-      $$('[data-step]', pf).forEach((b) => (b.onclick = () => { const [k, d] = b.dataset.step.split(':'); pf.dataset[k] = Math.max(0, Math.min(30, val(k) + Number(d))); show(); }));
-      $('#predsave', v).onclick = async () => {
-        try { const r = await api('POST', `/api/matches/${m.id}/prediction`, { a: val('a'), b: val('b') }); toast('Prediction saved'); render(r.match); } catch (e) { fail(e); }
-      };
-      const clr = $('#predclear', v);
-      if (clr) clr.onclick = async () => { try { const r = await api('POST', `/api/matches/${m.id}/prediction`, { clear: true }); render(r.match); } catch (e) { fail(e); } };
-    }
+    bindPred(v, m, render);
     $$('[data-vote]', v).forEach((b) => (b.onclick = async () => {
       try { const r = await api('POST', `/api/matches/${m.id}/motm`, { player_id: Number(b.dataset.vote) }); render(r.match); toast('Vote saved'); } catch (e) { fail(e); }
     }));
@@ -649,7 +737,7 @@ function todoHtml(items) {
   const left = (iso) => { const h = hours(iso); return h < 1 ? 'closes soon' : h < 24 ? `${Math.round(h)}h left` : `to ${DAYS[dt(iso).getDay()]}`; };
   const row = (t, i) => {
     const [href, ico, text, tm, hot] =
-      t.type === 'reply' ? [null, '✋', `Reply for ${DAYS_FULL[dt(t.starts_at).getDay()]}`, t.capacity - t.count_in > 0 ? `${t.capacity - t.count_in} spot${t.capacity - t.count_in > 1 ? 's' : ''} left` : 'full', true]
+      t.type === 'reply' ? ['#/match', '✋', `Reply for ${DAYS_FULL[dt(t.starts_at).getDay()]}`, t.capacity - t.count_in > 0 ? `${t.capacity - t.count_in} spot${t.capacity - t.count_in > 1 ? 's' : ''} left` : 'full', true]
       : t.type === 'motm' ? [`#/match/${t.match_id}/motm`, '★', 'Vote man of the match', left(t.closes_at), hours(t.closes_at) < 24]
       : t.type === 'rate' ? [`#/rate/${t.match_id}`, '⭐', `Rate the players${t.done ? ` ${t.done}/${t.total}` : ''}`, left(t.closes_at), hours(t.closes_at) < 12]
       : t.type === 'poll' ? ['#/poll', '🍽', `Vote: ${t.title}`, `to ${DAYS[dt(t.closes_at).getDay()]}`, hours(t.closes_at) < 12]
@@ -1254,6 +1342,15 @@ function newsShare(n) {
 // ---------- what's new in the app (P190) ----------
 // Newest first. `en` is shown on the page, `sr` goes into the WhatsApp message (Serbian latin, no diacritics).
 const UPDATES = [
+  { date: '2026-12-10', title: 'Home and Match are now separate pages', en: [
+    'New Home page (P100, the red tab): your to-do, a short line about the next match, the last result, an open poll, this season\'s leaders and the latest news.',
+    'The Match page (green tab) is just the next match: IN / OUT / WATCH, teams, score prediction and the squad.',
+    'Results moved into the Table page: tap RESULTS there, or "All results" under the last result. Tap FUDBAL TEXT at the top to go home.',
+  ], sr: [
+    'Nova pocetna strana Home (P100, crveni tab): vasi zadaci, kratko o sledecoj utakmici, poslednji rezultat, otvorena anketa, lideri sezone i najnovije vesti.',
+    'Strana Match (zeleni tab) je samo sledeca utakmica: IN / OUT / WATCH, timovi, prognoza rezultata i ekipa.',
+    'Rezultati su sada u tabeli: kliknite RESULTS na strani Table, ili "All results" ispod poslednjeg rezultata. Klik na FUDBAL TEXT gore vodi na pocetnu.',
+  ] },
   { date: '2026-12-10', title: 'New home page', en: [
     'The Match page is tidier: the next match card on top with big IN / OUT / WATCH buttons, then your to-do, the last result, the latest news and the squad.',
     'Tapping the button you already chose does nothing now. Changed your mind completely? Use "clear my reply" under the buttons.',
@@ -1533,7 +1630,7 @@ function viewEmail() {
   const v = mount('news');
   const draw = () => {
     const e = S.me.email || '';
-    v.innerHTML = `<div class="panel"><div class="panel-h">📧 Your email<span class="spacer"></span><a class="btn sm" href="#/match">‹ Back</a></div>
+    v.innerHTML = `<div class="panel"><div class="panel-h">📧 Your email<span class="spacer"></span><a class="btn sm" href="#/home">‹ Home</a></div>
       <div class="panel-b">
         <p>We put the match videos on YouTube and share them privately. Add the email of your <span class="y">Google account (Gmail)</span> so you can watch them.</p>
         <form id="emf" class="btn-row"><input type="email" name="email" value="${esc(e)}" placeholder="name@gmail.com" autocomplete="email" maxlength="200" style="max-width:340px" required>
@@ -1600,7 +1697,7 @@ async function viewNews() {
   const draw = () => {
     v.innerHTML = `<div class="panel"><div class="panel-h">News<span class="spacer"></span><a class="btn sm" href="#/poll">🍽 Poll</a> <a class="btn sm" href="#/updates">What's new in the app ›</a> ${S.me.is_admin ? '<button class="btn sm primary" id="newpost">+ Announcement</button>' : ''}</div>
       <div class="panel-b">${S.news.map((n) => newsItem(n, true)).join('') || '<div class="empty-state"><div class="ico">NO NEWS</div><p>Nothing announced yet.</p></div>'}</div></div>
-      <div class="btn-row backrow"><a class="btn ghost" href="#/match">‹ Match</a></div>`;
+      <div class="btn-row backrow"><a class="btn ghost" href="#/home">‹ Home</a></div>`;
     const np = $('#newpost', v);
     if (np) np.onclick = () => newsForm(null, reload);
     bindNews(v, reload);
@@ -2260,7 +2357,7 @@ window.addEventListener('beforeunload', (e) => { if (S.tac?.dirty && location.ha
 
 // ---------- fixtures ----------
 async function viewFixtures() {
-  const v = mount('fixtures');
+  const v = mount('fixtures');   // lights up the Table tab (TAB_OF)
   await loadMatches();
   const up = S.matches.filter((m) => m.status === 'upcoming').sort((a, b) => a.starts_at.localeCompare(b.starts_at));
   const past = S.matches.filter((m) => m.status !== 'upcoming');
@@ -2273,7 +2370,7 @@ async function viewFixtures() {
     <tbody>${list.map(row).join('') || `<tr><td colspan="5" class="muted">${empty}</td></tr>`}</tbody></table></div>`;
   v.innerHTML = `
     <div class="panel"><div class="panel-h">Upcoming<span class="spacer"></span>${S.me.is_admin ? '<a class="btn sm primary" href="#/admin/matches/new">+ New match</a>' : ''}</div>${table(up, 'Nothing scheduled.')}</div>
-    <div class="panel"><div class="panel-h">Results</div>${table(past, 'No matches played yet.')}</div>`;
+    <div class="panel"><div class="panel-h">Results<span class="spacer"></span><a class="btn sm" href="#/stats">‹ Table</a></div>${table(past, 'No matches played yet.')}</div>`;
   $$('tr[data-id]', v).forEach((tr) => (tr.onclick = () => (location.hash = `#/match/${tr.dataset.id}`)));
 }
 
@@ -2306,7 +2403,7 @@ async function viewStats() {
   const draw = () => {
     const { key, dir } = statSort;
     rows.sort((a, b) => (typeof a[key] === 'string' ? a[key].localeCompare(b[key]) : a[key] - b[key]) * dir || b.pts - a.pts || a.name.localeCompare(b.name));
-    v.innerHTML = `<div class="panel"><div class="panel-h">League table<span class="spacer"></span><span class="sub">${total_played} matches played</span></div>
+    v.innerHTML = `<div class="panel"><div class="panel-h">League table<span class="spacer"></span><span class="sub">${total_played} played</span><a class="btn sm" href="#/fixtures">Results ›</a></div>
       <div class="table-wrap"><table class="fm stats"><thead><tr><th class="num">#</th>${cols.map(([k, l, n, h]) =>
         `<th class="sortable ${n ? 'num' : ''} ${h ? 'hide-sm' : ''} ${k === key ? 'sorted' : ''}" data-k="${k}">${l}${k === key ? (dir < 0 ? '▾' : '▴') : ''}</th>`).join('')}</tr></thead>
       <tbody>${rows.map((r, i) => `<tr class="${r.id === S.me.id ? 'sel' : ''}"><td class="num dim">${i + 1}</td>${cols.map((c) => c[4](r)).join('')}</tr>`).join('')}

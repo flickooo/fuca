@@ -46,9 +46,9 @@ Login matches the **last 8 digits** of the phone, so `+381 64…`, `064…`, `00
    - **Points and table (P305):** computed on the fly from played matches (see §7).
    - **News (P101):** automatic posts for MOTM, milestones (10/25/50… goals, hat-tricks, clean sheets, win streaks, top rated), ability changes, photo, video, polls; plus admin announcements. Unread count in the header `[NEWS n]`.
    - **Photo** of the team per match (stored in `DATA_DIR/photos`) and **YouTube video link** (the owner films with two phones and makes the video with AutoCam, a separate project in `../fudbal-autocam`).
-8. **"Your to-do"** box on the home page (`GET /api/todo`) nags each person: **reply IN/OUT for the next match** (type `reply`, always first), add email, vote MOTM, rate players, predict, vote in an open poll.
+8. **"Your to-do"** box on the Home page (P100, `GET /api/todo`) nags each person: **reply IN/OUT for the next match** (type `reply`, always first), add email, vote MOTM, rate players, predict, vote in an open poll.
 
-Other pages: **P304 Results** (fixtures list), **P306 Player profile** (form, goals, badges, best partner, rivals, head-to-head), **P312 Rate**, **P320 Poll** (e.g. where the half-season dinner is), **P190 What's new**, **P180 Your email**, **P399 Admin** (Squad, Matches, Emails, Activity, Settings).
+Other pages: **P304 Results** (fixtures list, reached from the Table page and from the last result on Home; no tab of its own), **P306 Player profile** (form, goals, badges, best partner, rivals, head-to-head), **P312 Rate**, **P320 Poll** (e.g. where the half-season dinner is), **P190 What's new**, **P180 Your email**, **P399 Admin** (Squad, Matches, Emails, Activity, Settings).
 
 ## 5. Pages and routes (frontend)
 
@@ -56,7 +56,8 @@ Hash routes handled by `route()` in `app.js`:
 
 | Hash | Page | Function |
 |---|---|---|
-| `#/match` (home) | P302 Home: match card with IN/OUT/WATCH first, one-line to-do, last result (while `last_id` is set, 72 h), news line, compact squad with expandable groups, collapsed admin strip | `viewHome` (+ `matchCardHtml`, `choiceHtml`, `bindMatch`, `lastResultHtml`, `squadBlock`, `admStrip`, `newsLine`) |
+| `#/home` (also empty hash, logo tap) | P100 Home: live strip, to-do, next-match teaser row (→ `#/match`), last result (while `last_id` is set, 72 h) + "All results", admin WhatsApp alerts (folded), poll teaser, "This season" leaders (`/api/stats`), latest 5 news | `viewHome` (+ `teaserHtml`, `lastResultHtml`, `alertsHtml`, `pollTeaser`, `seasonHtml`, `newsItem`) |
+| `#/match` | P302 Match: next-match card with IN/OUT/WATCH, collapsed admin strip, Teams link, prediction while open, compact squad with expandable groups | `viewNext` (+ `matchCardHtml`, `choiceHtml`, `bindMatch`, `admStrip`, `predHtml`, `squadBlock`) |
 | `#/match/:id[/motm|predict]` | P302 Match detail (all panels) | `viewMatch` |
 | `#/tactics[/:id]` | P303 Teams (line-up editor) | `viewTactics` / `renderTactics` |
 | `#/live/:id` | P310 Live score | `viewLive` |
@@ -70,7 +71,7 @@ Hash routes handled by `route()` in `app.js`:
 | `#/email` | P180 Your email | `viewEmail` |
 | `#/admin/:sub` | P399 Admin (`squad`, `matches`, `emails`, `activity`, `settings`) | `viewAdmin` |
 
-The page number in the header comes from a chain of `location.hash.startsWith(...)` checks in `shell()`; add new pages there. Fastext tabs are the `TABS` array.
+The page number in the header comes from a chain of `location.hash.startsWith(...)` checks in `shell()`; add new pages there. Fastext tabs are the `TABS` array: Home (red) · Match (green) · Teams (yellow) · Table (cyan) · Admin (magenta). Pages without a tab light up their parent via `TAB_OF` (news/poll/updates/email → Home, live/rate → Match, player/fixtures → Table).
 
 ## 6. Data model (SQLite, `DATA_DIR/fudbal.db`)
 
