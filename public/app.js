@@ -465,8 +465,7 @@ function lastResultHtml(m) {
     <div class="lr-score"><span class="ta">${esc(m.team_a_name)}</span><span class="s">${m.score_a ?? 0}-${m.score_b ?? 0}</span><span class="tb">${esc(m.team_b_name)}</span></div>
     ${m.goals.length ? `<div class="lr-goals"><div class="A">${side('A')}</div><div class="B">${side('B')}</div></div>` : ''}
     ${motm}
-    <div class="lr-links" style="grid-template-columns:repeat(${links.length},1fr)">${links.join('')}</div>
-    <a class="lr-all" href="#/fixtures">All results ›</a></section>`;
+    <div class="lr-links" style="grid-template-columns:repeat(${links.length},1fr)">${links.join('')}</div></section>`;
 }
 
 // Squad on home: two-column IN list + collapsible groups; admins can switch to manage mode
@@ -558,7 +557,7 @@ async function viewNext(v) {
     const teams = `<section class="nx-teams"><div class="ph2">Teams<span class="spacer"></span><span class="sub">${m.lineup_published ? 'published' : 'not picked yet'}</span></div>
       <div class="nx-tb">${m.lineup_published ? `<a class="btn" href="#/tactics/${m.id}">View line-up ›</a>`
         : S.me.is_admin ? `<a class="btn primary" href="#/tactics/${m.id}">Pick teams ›</a>` : '<span class="muted">The manager hasn\'t announced the teams yet.</span>'}</div></section>`;
-    v.innerHTML = `${liveNow ? liveTopHtml(m) : ''}${matchCardHtml(m)}${teams}${m.predictions && !m.predictions.locked ? predHtml(m) : ''}${squadBlock(m)}`;
+    v.innerHTML = `${liveNow ? liveTopHtml(m) : ''}${matchCardHtml(m)}${teams}${m.predictions && !m.predictions.locked ? predHtml(m) : ''}${squadBlock(m)}${prevRow(false)}`;
     bindMatch(v, m, setM);
     bindPred(v, m, setM);
     const at = $('.adm-t', v);
@@ -585,6 +584,19 @@ async function viewNext(v) {
 }
 
 // ---------- Home (P100): to-do, next match teaser, last result, alerts, season, news ----------
+// Table / Results switch at the top of P305 and P304 (both keep the Table tab lit)
+function resSwitch(active) {
+  return `<nav class="ressw">${[['stats', 'Table'], ['fixtures', 'Results']].map(([h, l]) =>
+    `<a class="${h === active ? 'on' : ''}" href="#/${h}"${h === active ? ' aria-current="page"' : ''}>[ ${l} ]</a>`).join('')}</nav>`;
+}
+// row to the Results page; withLast adds the latest played match
+function prevRow(withLast) {
+  const last = (S.matches || []).filter((x) => x.status === 'played' && x.score_a != null)
+    .sort((a, b) => b.starts_at.localeCompare(a.starts_at) || b.id - a.id)[0];
+  if (withLast && !last) return '';
+  return `<a class="prevrow" href="#/fixtures"><span class="hl">📋 Previous matches${withLast
+    ? `<small>last: ${esc(last.team_a_name)} ${last.score_a}-${last.score_b} ${esc(last.team_b_name)} · ${fmtShort(last.starts_at)}</small>` : ''}</span><span class="go">›</span></a>`;
+}
 // one tappable row that sends you to the Match page
 function teaserHtml(m) {
   if (!m) return `<${S.me.is_admin ? 'a href="#/admin/matches/new"' : 'div'} class="nxt"><span class="nx-b"><span class="nx-l">Next match</span>
@@ -657,7 +669,7 @@ async function viewHome(v) {
     const news = (S.news || []).slice(0, 5);
     const newsHtml = news.length ? `<section class="homenews"><div class="ph2">News${S.newsUnread ? ` <span class="nb">${S.newsUnread} NEW</span>` : ''}<span class="spacer"></span><a class="btn sm" href="#/news">All news ›</a></div>
       <div class="hn-b">${news.map((x) => newsItem(x, false)).join('')}</div></section>` : '';
-    v.innerHTML = `${liveNow ? liveTopHtml(m) : ''}${td}${teaserHtml(m)}${lm ? lastResultHtml(lm) : ''}${alerts}${pollTeaser(poll)}${seasonHtml(stats)}${newsHtml}`;
+    v.innerHTML = `${liveNow ? liveTopHtml(m) : ''}${td}${teaserHtml(m)}${lm ? lastResultHtml(lm) : ''}${prevRow(true)}${alerts}${pollTeaser(poll)}${seasonHtml(stats)}${newsHtml}`;
     if (lm) bindPhoto(v, lm, (nl) => { lm = nl; draw(); });
     $$('.adm-al', v).forEach((el) => bindAlerts(el, el.dataset.al === 'm' ? m : lm, draw));
     const at = $('.adm-t', v);
@@ -682,6 +694,7 @@ async function viewMatch(id, focus) {
     const liveNow = m.status === 'upcoming' && m.clock_started;
     v.innerHTML = `
     ${liveNow ? `<a class="livestrip" href="#/live/${m.id}"><span><span class="flash">●</span> LIVE</span> <b><span class="chip-team A"></span> ${m.score_a ?? 0}-${m.score_b ?? 0} <span class="chip-team B" style="outline:1px solid #fff"></span></b> <span>WATCH ›</span></a>` : ''}
+    ${S.me.is_admin && m.status === 'played' ? `<div class="md-adm"><a class="btn ghost" href="#/admin/matches/${m.id}">✎ Edit match</a>${m.can_edit_goals ?? true ? `<a class="btn ghost" href="#/live/${m.id}">⚽ Edit goals</a>` : ''}</div>` : ''}
     ${S.me.is_admin ? alertsHtml(m) : ''}
     ${newsStrip()}
     <div class="grid2">
@@ -1437,11 +1450,11 @@ const UPDATES = [
   { date: '2026-12-10', title: 'Home and Match are now separate pages', en: [
     'New Home page (P100, the red tab): your to-do, a short line about the next match, the last result, an open poll, this season\'s leaders and the latest news.',
     'The Match page (green tab) is just the next match: IN / OUT / WATCH, teams, score prediction and the squad.',
-    'Results moved into the Table page: tap RESULTS there, or "All results" under the last result. Tap FUDBAL TEXT at the top to go home.',
+    'Results are on the Table page: tap [ RESULTS ] at the top, or "Previous matches" on Home. Tap FUDBAL TEXT at the top to go home.',
   ], sr: [
     'Nova pocetna strana Home (P100, crveni tab): vasi zadaci, kratko o sledecoj utakmici, poslednji rezultat, otvorena anketa, lideri sezone i najnovije vesti.',
     'Strana Match (zeleni tab) je samo sledeca utakmica: IN / OUT / WATCH, timovi, prognoza rezultata i ekipa.',
-    'Rezultati su sada u tabeli: kliknite RESULTS na strani Table, ili "All results" ispod poslednjeg rezultata. Klik na FUDBAL TEXT gore vodi na pocetnu.',
+    'Rezultati su na strani Table: kliknite [ RESULTS ] na vrhu, ili "Previous matches" na pocetnoj. Klik na FUDBAL TEXT gore vodi na pocetnu.',
   ] },
   { date: '2026-12-10', title: 'New home page', en: [
     'The Match page is tidier: the next match card on top with big IN / OUT / WATCH buttons, then your to-do, the last result, the latest news and the squad.',
@@ -2472,13 +2485,14 @@ async function viewFixtures() {
     <td>${fmtShort(m.starts_at)} <span class="dim">${fmtTime(m.starts_at)}</span></td>
     <td class="hide-sm">${esc(m.location)}</td><td class="hide-sm">${m.team_size}v${m.team_size}</td>
     <td>${m.status === 'played' && m.score_a != null ? `<b>${esc(m.team_a_name)} ${m.score_a}–${m.score_b} ${esc(m.team_b_name)}</b>` : m.status === 'upcoming' ? `${m.in_count} in` : ''}</td>
-    <td><span class="tag ${m.status}">${m.status}</span></td></tr>`;
+    <td class="fx-st">${S.me.is_admin && m.status !== 'cancelled' ? `<span class="tag ${m.status} hide-sm">${m.status}</span> <a class="btn sm ghost fx-edit" href="#/admin/matches/${m.id}">Edit</a>` : `<span class="tag ${m.status}">${m.status}</span>`}</td></tr>`;
   const table = (list, empty) => `<div class="table-wrap"><table class="fm"><thead><tr><th>Date</th><th class="hide-sm">Venue</th><th class="hide-sm">Format</th><th>Result</th><th></th></tr></thead>
     <tbody>${list.map(row).join('') || `<tr><td colspan="5" class="muted">${empty}</td></tr>`}</tbody></table></div>`;
-  v.innerHTML = `
+  v.innerHTML = `${resSwitch('fixtures')}
+    ${S.me.is_admin ? '<p class="fx-help dim">Tap a match for details · EDIT changes date/score · goals are edited on the match page</p>' : ''}
     <div class="panel"><div class="panel-h">Upcoming<span class="spacer"></span>${S.me.is_admin ? '<a class="btn sm primary" href="#/admin/matches/new">+ New match</a>' : ''}</div>${table(up, 'Nothing scheduled.')}</div>
-    <div class="panel"><div class="panel-h">Results<span class="spacer"></span><a class="btn sm" href="#/stats">‹ Table</a></div>${table(past, 'No matches played yet.')}</div>`;
-  $$('tr[data-id]', v).forEach((tr) => (tr.onclick = () => (location.hash = `#/match/${tr.dataset.id}`)));
+    <div class="panel"><div class="panel-h">Results</div>${table(past, 'No matches played yet.')}</div>`;
+  $$('tr[data-id]', v).forEach((tr) => (tr.onclick = (e) => { if (!e.target.closest('a')) location.hash = `#/match/${tr.dataset.id}`; }));
 }
 
 // ---------- stats ----------
@@ -2510,7 +2524,7 @@ async function viewStats() {
   const draw = () => {
     const { key, dir } = statSort;
     rows.sort((a, b) => (typeof a[key] === 'string' ? a[key].localeCompare(b[key]) : a[key] - b[key]) * dir || b.pts - a.pts || a.name.localeCompare(b.name));
-    v.innerHTML = `<div class="panel"><div class="panel-h">League table<span class="spacer"></span><span class="sub">${total_played} played</span><a class="btn sm" href="#/fixtures">Results ›</a></div>
+    v.innerHTML = `${resSwitch('stats')}<div class="panel"><div class="panel-h">League table<span class="spacer"></span><span class="sub">${total_played} played</span></div>
       <div class="table-wrap"><table class="fm stats"><thead><tr><th class="num">#</th>${cols.map(([k, l, n, h]) =>
         `<th class="sortable ${n ? 'num' : ''} ${h ? 'hide-sm' : ''} ${k === key ? 'sorted' : ''}" data-k="${k}">${l}${k === key ? (dir < 0 ? '▾' : '▴') : ''}</th>`).join('')}</tr></thead>
       <tbody>${rows.map((r, i) => `<tr class="${r.id === S.me.id ? 'sel' : ''}"><td class="num dim">${i + 1}</td>${cols.map((c) => c[4](r)).join('')}</tr>`).join('')}

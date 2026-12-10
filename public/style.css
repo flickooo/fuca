@@ -831,3 +831,19 @@ td.abl-cell { white-space: nowrap; }
 .abl-dry td.name a.plink { display: block; min-height: 44px; line-height: 44px; overflow: hidden; text-overflow: ellipsis; }
 .abl-src { font-size: 15px; margin: 4px 0; }
 .check:has(input[name="ability_locked"]) { min-height: 44px; }
+
+/* v34 results */
+.ressw { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+.ressw a { display: flex; align-items: center; justify-content: center; min-height: 48px; font-size: 24px; text-transform: uppercase; text-decoration: none; color: var(--cy); background: var(--bk); box-shadow: inset 0 0 0 2px var(--cy); }
+.ressw a.on { background: var(--cy); color: var(--bk); }
+.prevrow { display: flex; align-items: center; gap: 8px; min-height: 48px; margin-bottom: 14px; padding: 2px 8px 2px 12px; background: #0a0a2a; color: var(--wh); text-decoration: none; box-shadow: inset 4px 0 0 var(--cy); text-transform: uppercase; }
+.prevrow .hl { flex: 1; min-width: 0; font-size: 21px; color: var(--cy); }
+.prevrow .hl small { display: block; font-size: 17px; color: var(--wh); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.prevrow .go { flex: none; color: var(--ye); font-size: 26px; }
+#view > .prevrow:last-child { margin-top: 14px; }
+.fx-help { margin: 0 0 10px; font-size: 17px; }
+table.fm tbody tr.click td { height: 44px; }
+td.fx-st { white-space: nowrap; text-align: right; }
+.fx-edit { min-height: 40px; min-width: 56px; vertical-align: middle; }
+.md-adm { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+.md-adm .btn { min-height: 44px; }

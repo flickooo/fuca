@@ -48,7 +48,7 @@ Login matches the **last 8 digits** of the phone, so `+381 64…`, `064…`, `00
    - **Photo** of the team per match (stored in `DATA_DIR/photos`) and **YouTube video link** (the owner films with two phones and makes the video with AutoCam, a separate project in `../fudbal-autocam`).
 8. **"Your to-do"** box on the Home page (P100, `GET /api/todo`) nags each person: **reply IN/OUT for the next match** (type `reply`, always first), add email, vote MOTM, rate players, predict, vote in an open poll.
 
-Other pages: **P304 Results** (fixtures list, reached from the Table page and from the last result on Home; no tab of its own), **P306 Player profile** (form, goals, badges, best partner, rivals, head-to-head), **P312 Rate**, **P320 Poll** (e.g. where the half-season dinner is), **P190 What's new**, **P180 Your email**, **P399 Admin** (Squad, Matches, Emails, Activity, Settings).
+Other pages: **P304 Results** (fixtures list, reached from the Table/Results switch, "Previous matches" on Home and the Match page; no tab of its own), **P306 Player profile** (form, goals, badges, best partner, rivals, head-to-head), **P312 Rate**, **P320 Poll** (e.g. where the half-season dinner is), **P190 What's new**, **P180 Your email**, **P399 Admin** (Squad, Matches, Emails, Activity, Settings).
 
 ## 5. Pages and routes (frontend)
 
@@ -56,13 +56,13 @@ Hash routes handled by `route()` in `app.js`:
 
 | Hash | Page | Function |
 |---|---|---|
-| `#/home` (also empty hash, logo tap) | P100 Home: live strip, to-do, next-match teaser row (→ `#/match`), last result (while `last_id` is set, 72 h) + "All results", admin WhatsApp alerts (folded), poll teaser, "This season" leaders (`/api/stats`), latest 5 news | `viewHome` (+ `teaserHtml`, `lastResultHtml`, `alertsHtml`, `pollTeaser`, `seasonHtml`, `newsItem`) |
+| `#/home` (also empty hash, logo tap) | P100 Home: live strip, to-do, next-match teaser row (→ `#/match`), last result (while `last_id` is set, 72 h), "Previous matches" row (→ `#/fixtures`), admin WhatsApp alerts (folded), poll teaser, "This season" leaders (`/api/stats`), latest 5 news | `viewHome` (+ `teaserHtml`, `lastResultHtml`, `alertsHtml`, `pollTeaser`, `seasonHtml`, `newsItem`) |
 | `#/match` | P302 Match: next-match card with IN/OUT/WATCH, collapsed admin strip, Teams link, prediction while open, compact squad with expandable groups | `viewNext` (+ `matchCardHtml`, `choiceHtml`, `bindMatch`, `admStrip`, `predHtml`, `squadBlock`) |
 | `#/match/:id[/motm|predict]` | P302 Match detail (all panels) | `viewMatch` |
 | `#/tactics[/:id]` | P303 Teams (line-up editor) | `viewTactics` / `renderTactics` |
 | `#/live/:id` | P310 Live score | `viewLive` |
-| `#/fixtures` | P304 Results | `viewFixtures` |
-| `#/stats` | P305 Table | `viewStats` |
+| `#/fixtures` | P304 Results (Table/Results switch at the top; admins get EDIT per row) | `viewFixtures` |
+| `#/stats` | P305 Table (Table/Results switch at the top) | `viewStats` |
 | `#/player/:id` | P306 Profile | `viewProfile` |
 | `#/rate/:id` | P312 Picks (old matches: rate team-mates) | `viewRate` → `viewPicks` |
 | `#/news` | P101 News | `viewNews` |
