@@ -671,6 +671,13 @@ async function viewLive(id) {
     // full time; if the clock has run long (or it's a correction), ask when the game really ended
     const endAt = (fixing) => {
       const goFt = async (body) => {
+        // goals tapped in after this time were entered late: keep them, moved to the final whistle
+        const t = body.at ? Date.parse(body.at) : Date.now() - body.minutes_ago * 60e3;
+        const late = m.goals.filter((g) => Date.parse(g.created_at) > t);
+        if (late.length) {
+          if (!confirm(`${late.length === 1 ? 'This goal was' : 'These goals were'} recorded after ${fmtTime(new Date(t).toISOString())}:\n\n${late.map((g) => `• ${fmtTime(g.created_at)} ${pname(g.scorer_id)}${g.own_goal ? ' (own goal)' : ''}`).join('\n')}\n\nKeep ${late.length === 1 ? 'it' : 'them'} and move ${late.length === 1 ? 'it' : 'them'} to the final whistle?\n(If a goal is wrong, cancel and delete it with ✕ first.)`)) return false;
+          body = { ...body, move_late_goals: true };
+        }
         try {
           m = (await api('POST', `/api/matches/${m.id}/fulltime`, body)).match;
           if (fixing) { toast('Full time changed'); draw(); } else location.hash = `#/match/${m.id}`;
@@ -679,7 +686,7 @@ async function viewLive(id) {
       };
       const ko = m.kicked_off_at ? Date.parse(m.kicked_off_at) : null;
       const lastGoal = m.goals.length ? Math.max(...m.goals.map((g) => Date.parse(g.created_at))) : null;
-      const ok = (t) => (!ko || t > ko) && (!lastGoal || t >= lastGoal);
+      const ok = (t) => !ko || t > ko;
       const d = fixing && m.ended_at ? dt(m.ended_at) : new Date(ko ? Math.min(Date.now(), ko + 60 * 60e3) : Date.now()), p2 = (n) => String(n).padStart(2, '0');
       modal(fixing ? 'When did the game end?' : `End the match at ${m.score_a ?? 0}-${m.score_b ?? 0}?`, `
         ${fixing ? '' : `<p>The clock says <span class="y">${elapsed}'</span>. If you forgot to press Full time, pick when the game really ended.</p>
@@ -688,7 +695,7 @@ async function viewLive(id) {
         <div class="c" style="margin:12px 0 4px">OR EXACT TIME</div>`}
         <form id="ftf" class="btn-row"><input type="date" name="d" value="${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}" style="max-width:170px">
           <input type="time" name="t" value="${p2(d.getHours())}:${p2(d.getMinutes())}" style="max-width:120px" required><button class="btn primary">Set</button></form>
-        <p class="dim" style="font-size:17px">${ko ? `Kick-off was at <span class="y">${fmtTime(m.kicked_off_at)}</span>.` : ''}${lastGoal ? ` Last goal at <span class="y">${fmtTime(new Date(lastGoal).toISOString())}</span>.` : ''}
+        <p class="dim" style="font-size:17px">${ko ? `Kick-off was at <span class="y">${fmtTime(m.kicked_off_at)}</span>.` : ''}${lastGoal ? ` Last goal recorded at <span class="y">${fmtTime(new Date(lastGoal).toISOString())}</span> (goals entered after full time can be moved to the final whistle).` : ''}
           ${fixing ? '' : ' Man-of-the-match voting opens.'}</p>`, (root, close) => {
         $$('[data-ftago]', root).forEach((b) => (b.onclick = async () => { if (await goFt({ minutes_ago: Number(b.dataset.ftago) })) close(); }));
         $('#ftf', root).onsubmit = async (e) => { e.preventDefault(); const f = e.target;

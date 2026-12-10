@@ -815,6 +815,8 @@ route('POST', '/api/matches/:id/reset-live', (req, res, { user, params }) => {
 
 // Full time. body: {} = now, { minutes_ago: n } or { at: ISO } when someone forgot to press it.
 // Admins can also move the full-time of a finished match.
+const moveGoals = (late, t) => late.forEach((g, i) =>
+  db.prepare('UPDATE goals SET created_at=? WHERE id=?').run(new Date(t - (late.length - 1 - i)).toISOString(), g.id));
 route('POST', '/api/matches/:id/fulltime', (req, res, { user, body, params }) => {
   const m = liveMatch(Number(params.id));
   let t = Date.now();
@@ -823,15 +825,19 @@ route('POST', '/api/matches/:id/fulltime', (req, res, { user, body, params }) =>
   if (t > Date.now() + 60e3) bad('Full time can\'t be in the future');
   const started = m.kicked_off_at ? Date.parse(m.kicked_off_at) : null;
   if (started && t <= started) bad('Full time must be after kick-off');
-  const last = db.prepare('SELECT MAX(created_at) AS t FROM goals WHERE match_id=?').get(m.id).t;
-  if (last && t < Date.parse(last)) bad('Full time must be after the last goal — pick a later time');
+  // goals tapped in after the real final whistle (forgotten, entered late): with move_late_goals they're kept
+  // and moved to the final whistle, in the same order
+  const late = db.prepare('SELECT id FROM goals WHERE match_id=? AND created_at > ? ORDER BY created_at, id').all(m.id, new Date(t).toISOString());
+  if (late.length && !body.move_late_goals) bad(`${late.length} goal${late.length > 1 ? 's were' : ' was'} recorded after that time — pick a later time or move ${late.length > 1 ? 'them' : 'it'} to full time`);
   if (m.status === 'played') {
     if (body.minutes_ago == null && !body.at) return send(res, 200, { match: matchDetail(m.id, user) });
     requireAdmin(user);
+    moveGoals(late, t);
     db.prepare('UPDATE matches SET ended_at=? WHERE id=?').run(new Date(t).toISOString(), m.id);
     return send(res, 200, { match: matchDetail(m.id, user) });
   }
   if (!user.is_admin && (!started || t - started < 30 * 60e3)) throw new HttpError(403, 'Only an admin can end the match this early');
+  moveGoals(late, t);
   syncScore(m.id);
   db.prepare(`UPDATE matches SET status='played', ended_at=? WHERE id=?`).run(new Date(t).toISOString(), m.id);
   try { announceMilestones(); } catch (e) { console.error(e); }
