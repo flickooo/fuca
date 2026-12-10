@@ -789,3 +789,45 @@ a.nxt:active { background: var(--ye); color: var(--bk); }
 .nx-teams { margin-bottom: 14px; }
 .nx-tb { padding: 8px; }
 .nx-tb .btn { min-height: 44px; }
+/* v33 picks */
+.pk-sec { margin-top: 12px; }
+.pk-h { display: flex; align-items: center; gap: 6px; padding: 2px 8px; background: var(--bl); color: var(--ye); font-size: 22px; }
+.pk-h .spacer { flex: 1; }
+.pk-h > span:last-child { font-size: 17px; }
+.pk-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 5px; }
+.pk-b { display: flex; align-items: center; gap: 6px; min-height: 44px; min-width: 0; padding: 2px 8px; background: #111; color: var(--wh); border: 0; font: inherit; font-size: 20px; text-align: left; cursor: pointer; text-transform: uppercase; }
+.pk-b .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pk-b .chip-team { flex: none; }
+.pk-b .gl { flex: none; font-size: 13px; }
+.pk-b .ck { flex: none; }
+.pk-b.on { background: var(--ye); color: var(--bk); }
+.pk-b:disabled { opacity: .35; cursor: default; }
+.pk-res { display: grid; gap: 8px; }
+.pk-rh { color: var(--cy); font-size: 19px; }
+.pk-rr { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 0 4px; font-size: 20px; text-transform: uppercase; }
+.pk-rr > .dim:first-child { width: 16px; text-align: right; flex: none; }
+.pk-rr .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--wh); }
+.pk-rr b { font-weight: normal; color: var(--ye); flex: none; font-size: 18px; }
+.pk-rr.top .nm { color: var(--ye); }
+.pk-res a.plink { display: block; min-height: 44px; line-height: 44px; } /* tap target: the whole row height */
+.pk-adm { margin-top: 10px; padding-top: 6px; border-top: 1px dotted #333; }
+.pk-adm > .dim { font-size: 15px; margin-bottom: 4px; }
+
+/* v33 ability */
+.abl-line { margin: 4px 0 8px; font-size: 22px; line-height: 1.2; }
+.abl-line > b { font-size: 26px; font-weight: normal; }
+.abl-line .dim { font-size: 18px; }
+.abl-why { margin-top: 2px; font-size: 18px; color: var(--wh); }
+.abl-def { margin: 0 0 4px; font-size: 20px; }
+.abl-tr { font-size: 14px; vertical-align: 2px; }
+td.abl-cell { white-space: nowrap; }
+.abl-switch { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0 10px; }
+.abl-switch .btn { min-height: 44px; min-width: 72px; }
+#ablpanel .btn, #ablpanel input { min-height: 44px; }
+.abl-actions { margin-top: 10px; }
+.abl-dry { font-size: 18px; }
+.abl-dry th, .abl-dry td { padding: 2px 4px; }
+.abl-dry td.name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.abl-dry td.name a.plink { display: block; min-height: 44px; line-height: 44px; overflow: hidden; text-overflow: ellipsis; }
+.abl-src { font-size: 15px; margin: 4px 0; }
+.check:has(input[name="ability_locked"]) { min-height: 44px; }

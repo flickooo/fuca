@@ -155,6 +155,15 @@ CREATE TABLE IF NOT EXISTS poll_votes (
   at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   PRIMARY KEY (poll_id, player_id)
 );`);
+// v33 picks (P312): after full time everyone who played or watched picks best attacker, defender and keeper (replaces 0-10 ratings)
+db.exec(`CREATE TABLE IF NOT EXISTS picks (
+  match_id INTEGER,
+  voter_id INTEGER,
+  kind TEXT CHECK(kind IN ('attack','defence','keeper')),
+  player_id INTEGER,
+  created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  PRIMARY KEY (match_id, voter_id, kind)
+);`);
 addCol('players', 'is_guest', 'INTEGER NOT NULL DEFAULT 0');
 addCol('players', 'is_spectator', 'INTEGER NOT NULL DEFAULT 0');
 addCol('sessions', 'elevated', 'INTEGER NOT NULL DEFAULT 0');
@@ -166,6 +175,28 @@ addCol('players', 'email', 'TEXT'); // for sharing the match videos (YouTube); s
 addCol('matches', 'video_url', 'TEXT'); // YouTube link of the match video (admins set it after uploading)
 addCol('matches', 'photo', 'TEXT');       // team photo file name in DATA_DIR/photos
 addCol('matches', 'photo_by', 'INTEGER');
+// v33 ability engine: ability (players.rating, now a real number) moves by itself after each match; history in ability_log
+db.exec(`CREATE TABLE IF NOT EXISTS ability_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+  match_id INTEGER REFERENCES matches(id) ON DELETE CASCADE,   -- NULL = set by an admin
+  before REAL NOT NULL, after REAL NOT NULL,
+  pick_term REAL, result_term REAL, stat_term REAL,             -- NULL = skipped
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS ability_log_player ON ability_log(player_id);
+CREATE INDEX IF NOT EXISTS ability_log_match ON ability_log(match_id);`);
+addCol('players', 'ability_locked', 'INTEGER NOT NULL DEFAULT 0');
+addCol('matches', 'expected_a', 'REAL');          // team A's chance from the strength totals at publish (Elo-style)
+addCol('matches', 'ability_applied_at', 'TEXT');  // when the ability engine handled this match
+// ability = ability_base (the admin's starting number) + replay of the logged match deltas after ability_base_key
+// (matches up to that key were already in the number when the admin set it). Clamps 0–10 apply to the running value only.
+addCol('players', 'ability_base', 'REAL');
+addCol('players', 'ability_base_key', 'TEXT');   // match order key "starts_at#0000000id"; NULL = replay every match
+addCol('ability_log', 'delta', 'REAL');          // raw move of that match (before/after = values as actually applied)
+db.exec(`UPDATE ability_log SET delta = after - before WHERE delta IS NULL AND match_id IS NOT NULL;
+UPDATE players SET ability_base = rating, ability_base_key = (SELECT MAX(m.starts_at || '#' || substr('0000000000' || m.id, -10))
+  FROM ability_log l JOIN matches m ON m.id=l.match_id WHERE l.player_id=players.id) WHERE ability_base IS NULL;`);
 
 // ---------- helpers ----------
 const normPhone = (p) => {
@@ -325,9 +356,9 @@ setInterval(() => { for (const k of [...attempts.keys()]) limited(k); }, 10 * 60
 
 // ---------- domain ----------
 const pubPlayer = (p, admin) => ({
-  id: p.id, name: p.name, position: p.position, rating: p.rating, is_admin: !!p.is_admin, active: !!p.active, is_guest: !!p.is_guest, is_spectator: !!p.is_spectator,
+  id: p.id, name: p.name, position: p.position, rating: Math.round(p.rating * 10) / 10, is_admin: !!p.is_admin, active: !!p.active, is_guest: !!p.is_guest, is_spectator: !!p.is_spectator,
   ...(admin && !p.is_guest ? { phone: p.phone, email: p.email || null } : {}),
-  ...(admin ? { has_pin: !!p.pin_hash } : {}),
+  ...(admin ? { has_pin: !!p.pin_hash, ability_locked: !!p.ability_locked } : {}),
 });
 const meJson = (u) => ({ ...pubPlayer(u, true), admin_account: !!u.admin_account });
 
@@ -414,8 +445,55 @@ const ratingInfo = (m, user) => {
     results: open ? [] : matchRatings(m.id) };
 };
 
+// ---- v33 picks: best attacker / defender / keeper, same RATE_HOURS window; matches that ended from PICKS_FROM on ----
+const PICKS_FROM = '2026-12-10';               // ended_at >= this: picks instead of ratings (older matches keep their ratings)
+const PICK_KINDS = ['attack', 'defence', 'keeper'];
+const isPicksMatch = (m) => m.status === 'played' && !!m.ended_at && m.ended_at >= PICKS_FROM;
+// keepers = in goal that night (line-up slot 0 or role gk); outfield = the rest of the line-up
+const pickRoles = (mid) => {
+  const rows = db.prepare(`SELECT l.player_id, l.slot, a.role FROM lineups l
+    LEFT JOIN attendance a ON a.match_id=l.match_id AND a.player_id=l.player_id WHERE l.match_id=?`).all(mid);
+  const keepers = rows.filter((r) => r.slot === 0 || r.role === 'gk').map((r) => r.player_id);
+  return { keepers, outfield: rows.filter((r) => !keepers.includes(r.player_id)).map((r) => r.player_id) };
+};
+// picks that still count: the player is in the line-up now, in goal for keeper / outfield for the other two
+// (votes for someone taken out of the line-up later are ignored, the rows stay)
+const validPicks = (mid) => {
+  const { keepers, outfield } = pickRoles(mid);
+  return db.prepare('SELECT voter_id, kind, player_id FROM picks WHERE match_id=? AND player_id IS NOT NULL').all(mid)
+    .filter((r) => (r.kind === 'keeper' ? keepers : outfield).includes(r.player_id));
+};
+const pickResults = (mid) => {
+  const out = { attack: [], defence: [], keeper: [] }, n = {};
+  for (const r of validPicks(mid)) { const k = r.kind + ':' + r.player_id; n[k] = (n[k] || 0) + 1; }
+  for (const [k, c] of Object.entries(n).sort((a, b) => b[1] - a[1] || Number(a[0].split(':')[1]) - Number(b[0].split(':')[1]))) {
+    const [kind, pid] = k.split(':');
+    if (out[kind] && out[kind].length < 3) out[kind].push({ player_id: Number(pid), n: c });
+  }
+  return out;
+};
+const picksInfo = (m, user) => {
+  if (!isPicksMatch(m)) return null;
+  const closes = rateClosesAt(m);
+  const open = Date.now() < Date.parse(closes);
+  const played = playedIds(m.id), watchers = watcherIds(m.id), guests = guestIds();
+  const mine = { attack: null, defence: null, keeper: null };
+  for (const r of db.prepare('SELECT kind, player_id FROM picks WHERE match_id=? AND voter_id=?').all(m.id, user.id)) mine[r.kind] = r.player_id;
+  const voterIds = db.prepare('SELECT DISTINCT voter_id FROM picks WHERE match_id=?').all(m.id).map((r) => r.voter_id);
+  const { keepers, outfield } = pickRoles(m.id);
+  const info = { open, closes_at: closes, can_pick: open && (played.has(user.id) || watchers.has(user.id)) && !user.is_guest,
+    mine, voters: voterIds.length, keepers, outfield, results: !open || user.is_admin ? pickResults(m.id) : null };
+  if (user.is_admin) {
+    const eligible = [...[...played].filter((id) => !guests.has(id) && !watchers.has(id)), ...watchers];
+    info.eligible = eligible.length;
+    info.not_picked = eligible.filter((id) => !voterIds.includes(id));
+  }
+  return info;
+};
+
 const matchDetail = (id, user) => {
   const m = db.prepare('SELECT * FROM matches WHERE id=?').get(id);
+  const picks = m ? picksInfo(m, user) : null;
   if (!m) throw new HttpError(404, 'Match not found');
   const att = db.prepare(`SELECT a.player_id, a.status, a.updated_at, a.paid, a.invited_by, a.role FROM attendance a JOIN players p ON p.id=a.player_id
     WHERE a.match_id=? AND p.active=1 ORDER BY a.updated_at ASC`).all(id);
@@ -428,7 +506,7 @@ const matchDetail = (id, user) => {
   const goals = db.prepare('SELECT id, team, scorer_id, assist_id, own_goal, created_by, created_at FROM goals WHERE match_id=? ORDER BY created_at, id').all(id)
     .map((g) => ({ ...g, own_goal: !!g.own_goal, minute: goalMinute(m, g.created_at) }));
   return { ...m, lineup_published: !!m.lineup_published, capacity: cap, attendance, lineup, goals, played_ids: [...playedIds(id)], can_edit_goals: canEditGoals(m, user),
-    motm: motmInfo(m, user), points: matchPoints(m), predictions: predInfo(m, user), ratings: ratingInfo(m, user), live_open: liveOpen(m), live_opens_at: new Date(Date.parse(m.starts_at) - LIVE_OPENS_MIN * 60e3).toISOString(), my_status: mine ? mine.status : null,
+    motm: motmInfo(m, user), points: matchPoints(m), predictions: predInfo(m, user), ratings: picks ? null : ratingInfo(m, user), picks, live_open: liveOpen(m), live_opens_at: new Date(Date.parse(m.starts_at) - LIVE_OPENS_MIN * 60e3).toISOString(), my_status: mine ? mine.status : null,
     ...(user.is_admin ? { late_drops: db.prepare('SELECT player_id, at FROM late_drops WHERE match_id=? ORDER BY at').all(id) } : {}) };
 };
 
@@ -436,6 +514,13 @@ const requireAdmin = (u) => { if (!u.is_admin) throw new HttpError(403, 'Admins 
 const int = (v, name, min, max) => {
   const n = Number(v); if (!Number.isInteger(n) || n < min || n > max) bad(`${name} must be ${min}–${max}`); return n;
 };
+// v33: ability is a real number now (moved by the ability engine); admins may type one decimal
+const r1 = (x) => Math.round(x * 10) / 10;
+const ablVal = (v) => {
+  const n = Number(v); if (v === '' || v == null || !Number.isFinite(n) || n < 0 || n > 10) bad('Ability must be 0–10'); return r1(n);
+};
+// an admin form sends the shown (1-decimal) value back: treat that as "unchanged" so the hidden decimals stay
+const keepAbl = (ex, v) => (Math.abs(v - ex) < 0.05 ? ex : v);
 const POSITIONS = ['GK', 'DEF', 'MID', 'FWD'];
 
 // ---------- routes: auth ----------
@@ -493,7 +578,7 @@ route('GET', '/api/players', (req, res, { user }) => {
   // form = average team-mate rating over the last 5 rated games (used by Auto-balance)
   const hist = ratingHistory();
   send(res, 200, { players: rows.map((p) => { const last = (hist[p.id] || []).slice(0, 5);
-    return { ...pubPlayer(p, user.is_admin), form: avgOf(last), form_n: last.length }; }) });
+    return { ...pubPlayer(p, user.is_admin), form: avgOf(last), form_n: last.length, trend: abilityTrend(p.id) }; }) });
 });
 
 const playerFields = (b, existing = {}) => {
@@ -503,7 +588,7 @@ const playerFields = (b, existing = {}) => {
   if (phone.length < 8) bad('Phone number looks too short');
   const position = String(b.position ?? existing.position ?? 'MID').toUpperCase();
   if (!POSITIONS.includes(position)) bad('Position must be GK, DEF, MID or FWD');
-  const rating = int(b.rating ?? existing.rating ?? 5, 'Ability', 0, 10);
+  const rating = existing.rating != null ? keepAbl(existing.rating, ablVal(b.rating ?? existing.rating)) : ablVal(b.rating ?? 5);
   const is_admin = (b.is_admin ?? !!existing.is_admin) ? 1 : 0;
   const active = (b.active ?? (existing.active ?? 1)) ? 1 : 0;
   const is_spectator = (b.is_spectator ?? !!existing.is_spectator) ? 1 : 0;
@@ -520,6 +605,8 @@ route('POST', '/api/players', (req, res, { user, body }) => {
   if (phoneTaken(f.phone)) bad('A player with this phone number already exists');
   const r = db.prepare('INSERT INTO players(name,phone,position,rating,is_admin,active,pin_hash,is_spectator) VALUES(?,?,?,?,?,?,?,?)')
     .run(f.name, f.phone, f.position, f.rating, f.is_admin, f.active, f.pin ? hashPw(f.pin) : null, f.is_spectator);
+  if (body.ability_locked) db.prepare('UPDATE players SET ability_locked=1 WHERE id=?').run(Number(r.lastInsertRowid));
+  db.prepare('UPDATE players SET ability_base=rating WHERE id=?').run(Number(r.lastInsertRowid)); // starting value for the ability engine
   send(res, 201, { id: Number(r.lastInsertRowid) });
 });
 
@@ -532,12 +619,13 @@ route('PUT', '/api/players/:id', (req, res, { user, body, params }) => {
     // editing a guest without giving a number: keep them a guest
     const name = String(body.name ?? ex.name).trim() || ex.name;
     const position = POSITIONS.includes(String(body.position || '').toUpperCase()) ? String(body.position).toUpperCase() : ex.position;
-    const rating = body.rating != null ? int(body.rating, 'Ability', 0, 10) : ex.rating;
+    const rating = body.rating != null ? keepAbl(ex.rating, ablVal(body.rating)) : ex.rating;
     db.prepare('UPDATE players SET name=?, position=?, rating=? WHERE id=?').run(name, position, rating, ex.id);
+  if (ex.rating !== rating) logManualAbility(ex.id, ex.rating, rating);
   if (ex.rating !== rating && body.announce) {
     const up = rating > ex.rating;
     db.prepare('INSERT INTO news(kind, title, body, player_id, old_val, new_val, created_by) VALUES(?,?,?,?,?,?,?)')
-      .run('ability', `${up ? 'ABILITY UP' : 'ABILITY DOWN'}: ${name.toUpperCase()}`, String(body.note || '').trim().slice(0, 300), ex.id, ex.rating, rating, user.id);
+      .run('ability', `${up ? 'ABILITY UP' : 'ABILITY DOWN'}: ${name.toUpperCase()}`, String(body.note || '').trim().slice(0, 300), ex.id, r1(ex.rating), rating, user.id);
   }
     return send(res, 200, { ok: true });
   }
@@ -556,10 +644,12 @@ route('PUT', '/api/players/:id', (req, res, { user, body, params }) => {
     if (ex.id !== user.id) db.prepare('DELETE FROM sessions WHERE player_id=?').run(ex.id);
   }
   if (!f.active) db.prepare('DELETE FROM sessions WHERE player_id=?').run(ex.id);
+  if (ex.rating !== f.rating) logManualAbility(ex.id, ex.rating, f.rating);
+  if (body.ability_locked !== undefined) db.prepare('UPDATE players SET ability_locked=? WHERE id=?').run(body.ability_locked ? 1 : 0, ex.id);
   if (ex.rating !== f.rating && body.announce) {
     const up = f.rating > ex.rating;
     db.prepare('INSERT INTO news(kind, title, body, player_id, old_val, new_val, created_by) VALUES(?,?,?,?,?,?,?)')
-      .run('ability', `${up ? 'ABILITY UP' : 'ABILITY DOWN'}: ${f.name.toUpperCase()}`, String(body.note || '').trim().slice(0, 300), ex.id, ex.rating, f.rating, user.id);
+      .run('ability', `${up ? 'ABILITY UP' : 'ABILITY DOWN'}: ${f.name.toUpperCase()}`, String(body.note || '').trim().slice(0, 300), ex.id, r1(ex.rating), f.rating, user.id);
   }
   send(res, 200, { ok: true });
 });
@@ -703,6 +793,9 @@ route('PUT', '/api/matches/:id/lineup', (req, res, { user, body, params }) => {
       .run(String(body.formation_a || ''), String(body.formation_b || ''), body.publish ? 1 : 0, m.id);
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
+  // v33: the expected result is fixed when the teams are published (before kick-off), so later edits don't rewrite history
+  if (body.publish && m.status === 'upcoming' && !m.kicked_off_at) db.prepare('UPDATE matches SET expected_a=? WHERE id=?').run(expectedA(m.id), m.id);
+  if (m.status === 'played') reapplyAbility(m.id);
   send(res, 200, { match: matchDetail(m.id, user) });
 });
 
@@ -1031,9 +1124,41 @@ route('POST', '/api/matches/:id/prediction', (req, res, { user, body, params }) 
   send(res, 200, { match: matchDetail(m.id, user) });
 });
 
+// v33 picks: body {attack, defence, keeper}; a missing key = unchanged, null/'' = clear, an id = pick
+route('POST', '/api/matches/:id/picks', (req, res, { user, body, params }) => {
+  const m = db.prepare('SELECT * FROM matches WHERE id=?').get(Number(params.id));
+  if (!m) throw new HttpError(404, 'Match not found');
+  if (m.status !== 'played') bad('Picks open after full time');
+  const info = picksInfo(m, user);
+  if (!info) bad('This match uses ratings, not picks');
+  if (!info.open) bad('Picks are closed for this match');
+  if (!info.can_pick) bad('Only players who played (or watched) can pick');
+  const todo = [];
+  for (const kind of PICK_KINDS) {
+    if (!(kind in body)) continue;
+    const v = body[kind];
+    if (v == null || v === '') { todo.push([kind, null]); continue; }
+    // a player id: a whole number (or its digits as text); arrays, booleans, decimals are refused
+    const pid = typeof v === 'number' || (typeof v === 'string' && /^\d+$/.test(v)) ? Number(v) : NaN;
+    if (!Number.isInteger(pid)) bad('Unknown player');
+    if (pid === user.id) bad("You can't pick yourself");
+    if (kind === 'keeper' ? !info.keepers.includes(pid) : !info.outfield.includes(pid))
+      bad(kind === 'keeper' ? 'Pick a player who was in goal' : 'Pick an outfield player from this match');
+    todo.push([kind, pid]);
+  }
+  if (!todo.length) bad('Nothing to save');
+  for (const [kind, pid] of todo) {
+    if (pid == null) db.prepare('DELETE FROM picks WHERE match_id=? AND voter_id=? AND kind=?').run(m.id, user.id, kind);
+    else db.prepare(`INSERT INTO picks(match_id, voter_id, kind, player_id) VALUES(?,?,?,?)
+      ON CONFLICT(match_id, voter_id, kind) DO UPDATE SET player_id=excluded.player_id, created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')`).run(m.id, user.id, kind, pid);
+  }
+  send(res, 200, { match: matchDetail(m.id, user) });
+});
+
 route('POST', '/api/matches/:id/ratings', (req, res, { user, body, params }) => {
   const m = db.prepare('SELECT * FROM matches WHERE id=?').get(Number(params.id));
   if (!m) throw new HttpError(404, 'Match not found');
+  if (m.ended_at && m.ended_at >= PICKS_FROM) bad('Ratings were replaced by picks');
   const info = ratingInfo(m, user);
   if (!info || !info.open) bad('Ratings are closed for this match');
   if (!info.can_rate) bad('Only players who played (or watched) can rate');
@@ -1070,7 +1195,7 @@ route('GET', '/api/admin/ability-suggestions', (req, res, { user }) => {
     const recent = (hist[p.id] || []).slice(0, 10);
     if (recent.length < 3) continue;           // need at least 3 rated games
     const avg = avgOf(recent), suggest = Math.max(0, Math.min(10, Math.round(avg)));
-    if (Math.abs(suggest - p.rating) >= 1) out.push({ id: p.id, name: p.name, rating: p.rating, avg, games: recent.length, suggest });
+    if (Math.abs(suggest - p.rating) >= 1) out.push({ id: p.id, name: p.name, rating: r1(p.rating), avg, games: recent.length, suggest });
   }
   send(res, 200, { suggestions: out.sort((a, b) => Math.abs(b.suggest - b.rating) - Math.abs(a.suggest - a.rating)) });
 });
@@ -1095,6 +1220,13 @@ route('GET', '/api/todo', (req, res, { user }) => {
     const label = `${m.team_a_name} ${m.score_a ?? 0}-${m.score_b ?? 0} ${m.team_b_name}`;
     const mo = motmInfo(m, user);
     if (mo && mo.open && mo.can_vote && !mo.my_vote) items.push({ type: 'motm', match_id: m.id, starts_at: m.starts_at, label, closes_at: mo.closes_at });
+    const pk = picksInfo(m, user);
+    if (pk) {                                   // v33: picks replace ratings for matches ended from PICKS_FROM on
+      const done = PICK_KINDS.filter((k) => pk.mine[k] != null).length;
+      const need = (pk.outfield.some((id) => id !== user.id) ? 2 : 0) + (pk.keepers.some((id) => id !== user.id) ? 1 : 0);
+      if (pk.open && pk.can_pick && done < Math.min(3, need)) items.push({ type: 'picks', match_id: m.id, label, starts_at: m.starts_at, closes_at: pk.closes_at, done });
+      continue;
+    }
     const r = ratingInfo(m, user);
     if (r && r.open && r.can_rate) {
       const done = Object.keys(r.mine).length;
@@ -1189,7 +1321,7 @@ route('GET', '/api/players/:id/profile', (req, res, { user, params }) => {
     return { match_id: g.id, starts_at: g.starts_at, team: g.team, team_name: g.team === 'A' ? g.team_a_name : g.team_b_name,
       opp_name: g.team === 'A' ? g.team_b_name : g.team_a_name, for: mine, against: theirs,
       result: mine > theirs ? 'W' : mine < theirs ? 'L' : 'D', sub: g.slot >= 100,
-      goals: goalsBy[g.id] || 0, assists: assistsBy[g.id] || 0, own_goals: ogBy[g.id] || 0, motm, pts: mp.pts, gk: !!mp.gk, blocks: mp.blocks || 0 };
+      goals: goalsBy[g.id] || 0, assists: assistsBy[g.id] || 0, own_goals: ogBy[g.id] || 0, motm, pts: mp.pts, gk: !!mp.gk, blocks: mp.blocks || 0, def: !!mp.def, def_pts: mp.def_pts || 0 };
   });
   const sum = (k) => list.reduce((a, g) => a + (typeof g[k] === 'boolean' ? (g[k] ? 1 : 0) : g[k]), 0);
   const count = (r) => list.filter((g) => g.result === r).length;
@@ -1211,7 +1343,8 @@ route('GET', '/api/players/:id/profile', (req, res, { user, params }) => {
   const rel = relations(p.id, hist);
   const ability_history = db.prepare(`SELECT old_val, new_val, body, created_at FROM news WHERE kind='ability' AND player_id=? ORDER BY id DESC LIMIT 10`).all(p.id);
   const myRatings = ratingHistory()[p.id] || [];
-  send(res, 200, { ability_history, badges, ...rel, ratings: { avg: avgOf(myRatings), games: myRatings.length, last: myRatings.slice(0, 10) }, player: pubPlayer(p, false), totals: {
+  send(res, 200, { ability_history, ability: abilityWhy(p.id), badges, ...rel, ratings: { avg: avgOf(myRatings), games: myRatings.length, last: myRatings.slice(0, 10) }, player: pubPlayer(p, false), totals: {
+    def_pts: r2(list.reduce((x, g) => x + g.def_pts, 0)), def_games: list.filter((g) => g.def).length,
     played: list.length, won: count('W'), drawn: count('D'), lost: count('L'), goals: sum('goals'), assists: sum('assists'),
     motm: sum('motm'), own_goals: sum('own_goals'), win_pct: list.length ? Math.round(count('W') / list.length * 100) : 0,
     signed_in: signups.ins || 0, signed_out: signups.outs || 0,
@@ -1237,6 +1370,7 @@ route('GET', '/api/backup', (req, res, { user }) => {
 const POINT_DEFAULTS = {
   win: 2, draw: 1, loss: 0, goal: 0.5, assist: 0.25, own_goal: -0.25, motm: 1,
   gk_clean_block: 0.25, gk_block_minutes: 5, gk_conceded: -0.25, match_minutes: 60,
+  def_block: 0.125, def_conceded: -0.125, // v33: defenders (DEF that night, not in goal), same blocks as keepers
 };
 const POINT_LIMITS = { gk_block_minutes: [1, 30], match_minutes: [10, 180] };
 const pointRules = () => {
@@ -1246,14 +1380,33 @@ const pointRules = () => {
 };
 const r2 = (x) => Math.round(x * 100) / 100;
 
-// Points every player earned in one played match: { pid: { pts, gk, blocks, conceded } }
-const matchPoints = (m, R = pointRules()) => {
+// match length used for keeper / defender blocks and goals-per-hour: kick-off → full time (sane), else the rule's minutes
+const matchSpan = (m, R = pointRules()) => {
+  const start = Date.parse(m.kicked_off_at);
+  const endRaw = m.ended_at ? Date.parse(m.ended_at) : NaN;
+  return { start, end: endRaw > start && endRaw - start <= 150 * 60e3 ? endRaw : start + R.match_minutes * 60e3 };
+};
+// full clean blocks of gk_block_minutes between the goals against (times = when they were tapped / given)
+const cleanBlocks = (m, against, R) => {
+  const { start, end } = matchSpan(m, R);
+  const block = R.gk_block_minutes * 60e3;
+  let prev = start, blocks = 0;
+  for (const t of against.map((g) => Date.parse(g.created_at)).sort((x, y) => x - y)) {
+    const tt = Math.min(Math.max(t, start), end);
+    blocks += Math.floor((tt - prev) / block); prev = tt;
+  }
+  return blocks + Math.floor((end - prev) / block);
+};
+// Points every player earned in one played match: { pid: { pts, gk, blocks, conceded, gk_pts, def, def_pts } }
+const matchPoints =(m, R = pointRules()) => {
   const out = {};
   if (m.status !== 'played' || m.score_a == null || m.score_b == null) return out;
-  const lineup = db.prepare('SELECT player_id, team, slot FROM lineups WHERE match_id=?').all(m.id);
+  const lineup = db.prepare(`SELECT l.player_id, l.team, l.slot, a.role, p.position FROM lineups l JOIN players p ON p.id=l.player_id
+    LEFT JOIN attendance a ON a.match_id=l.match_id AND a.player_id=l.player_id WHERE l.match_id=?`).all(m.id);
   const goals = db.prepare('SELECT team, scorer_id, assist_id, own_goal, created_at FROM goals WHERE match_id=?').all(m.id);
   const closes = voteClosesAt(m);
   const motm = closes && new Date() >= new Date(closes) ? motmWinners(m.id) : [];
+  const timed = !!(m.clock_started && m.kicked_off_at);
   for (const l of lineup) {
     const f = l.team === 'A' ? m.score_a : m.score_b, a = l.team === 'A' ? m.score_b : m.score_a;
     let pts = f > a ? R.win : f < a ? R.loss : R.draw;
@@ -1262,29 +1415,29 @@ const matchPoints = (m, R = pointRules()) => {
       if (g.assist_id === l.player_id) pts += R.assist;
     }
     if (motm.includes(l.player_id)) pts += R.motm;
-    const row = { pts, gk: false, blocks: 0, conceded: 0, timed: false, live_goals: true, gk_pts: 0 };
+    const row = { pts, gk: false, blocks: 0, conceded: 0, timed: false, live_goals: true, gk_pts: 0, def: false, def_pts: 0 };
+    const against = goals.filter((g) => g.team !== l.team);
     if (l.slot === 0) {
       // goalkeeper: penalty per goal conceded, bonus for every full clean block of minutes.
       // Only counted when the clock was used and goals were recorded live, and never below 0:
       // being in goal can't cost a keeper points compared with his team-mates.
       row.gk = true; row.conceded = a;
-      const against = goals.filter((g) => g.team !== l.team);
-      row.timed = !!(m.clock_started && m.kicked_off_at);
+      row.timed = timed;
       row.live_goals = against.length === a;
       if (row.timed && against.length === a) {          // only when ▶ Kick off was used and goals were recorded live
-        const start = Date.parse(m.kicked_off_at);
-        const endRaw = m.ended_at ? Date.parse(m.ended_at) : NaN;
-        const end = endRaw > start && endRaw - start <= 150 * 60e3 ? endRaw : start + R.match_minutes * 60e3;
-        const block = R.gk_block_minutes * 60e3;
-        let prev = start, blocks = 0;
-        for (const t of against.map((g) => Date.parse(g.created_at)).sort((x, y) => x - y)) {
-          const tt = Math.min(Math.max(t, start), end);
-          blocks += Math.floor((tt - prev) / block); prev = tt;
-        }
-        blocks += Math.floor((end - prev) / block);
+        const blocks = cleanBlocks(m, against, R);
         row.blocks = blocks;
         row.gk_pts = r2(Math.max(0, blocks * R.gk_clean_block + a * R.gk_conceded));
         pts += row.gk_pts;
+      }
+    } else if (l.position === 'DEF' && l.role !== 'gk') {
+      // v33 defence points: a DEF that night (not in goal) gets the keeper formula at its own (half) rates, same live-goals rule
+      row.def = true; row.conceded = a; row.timed = timed; row.live_goals = against.length === a;
+      if (timed && against.length === a) {
+        const blocks = cleanBlocks(m, against, R);
+        row.blocks = blocks;
+        row.def_pts = r2(Math.max(0, blocks * R.def_block + a * R.def_conceded));
+        pts += row.def_pts;
       }
     }
     row.pts = r2(pts);
@@ -1301,10 +1454,379 @@ route('PUT', '/api/settings/points', (req, res, { user, body }) => {
     const v = body[k] === '' || body[k] == null ? POINT_DEFAULTS[k] : Number(body[k]);
     const [lo, hi] = POINT_LIMITS[k] || [-10, 10];
     if (!Number.isFinite(v) || v < lo || v > hi) bad(`${k.replace(/_/g, ' ')} must be between ${lo} and ${hi}`);
-    rules[k] = POINT_LIMITS[k] ? Math.round(v) : r2(v);
+    rules[k] = POINT_LIMITS[k] ? Math.round(v) : Math.round(v * 1000) / 1000; // 3 decimals: defender rules are 0.125
   }
   setSetting('point_rules', JSON.stringify(rules));
   send(res, 200, { rules });
+});
+
+// ---------- ability engine ----------
+// v33 (ABILITY_SPEC.md §3): after each played match ability (players.rating, a real number) moves by
+//   delta = K × weighted average of three terms in −1..+1: picks (best attacker/defender/keeper share), result vs the
+//   expected result (Elo-style, from the strength totals at publish) and stats by position that night.
+// A term that can't be computed is skipped and its weight shared by the others. Only with settings.ability_auto='1',
+// for players with 3+ played matches who aren't locked. Every move is logged in ability_log (raw delta + the before/after
+// actually applied). A player's number is always rebuilt as ability_base + the logged deltas in match order (rebuildAbility),
+// so undoing a match never drifts at the 0/10 clamp.
+const ABILITY_DEFAULTS = { pick: 0.5, result: 0.3, stat: 0.2, k: 0.25 };
+const ABL_MIN_GAMES = 3, ABL_GROUP_MATCHES = 10, ABL_MIN_VOTERS = 4, ABL_ELO_SCALE = 12;
+const abilityAuto = () => getSetting('ability_auto') === '1';
+const abilityWeights = () => {
+  let saved = {};
+  try { saved = JSON.parse(getSetting('ability_weights') || '{}'); } catch {}
+  return { ...ABILITY_DEFAULTS, ...saved };
+};
+const r4 = (x) => Math.round(x * 1e4) / 1e4;
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+const playedMatchList = () => db.prepare(`SELECT * FROM matches WHERE status='played' AND score_a IS NOT NULL AND score_b IS NOT NULL ORDER BY starts_at, id`).all();
+const pickWindowClosed = (m) => m.status === 'played' && Date.now() >= Date.parse(rateClosesAt(m));
+
+// team A's chance before kick-off from the line-up strength totals (strength = ability; rmap = simulated abilities)
+const expectedA = (mid, rmap = null) => {
+  const s = { A: 0, B: 0 };
+  for (const l of db.prepare('SELECT l.player_id, l.team, p.rating FROM lineups l JOIN players p ON p.id=l.player_id WHERE l.match_id=?').all(mid))
+    if (s[l.team] != null) s[l.team] += rmap && rmap[l.player_id] != null ? rmap[l.player_id] : l.rating;
+  return r4(1 / (1 + 10 ** ((s.B - s.A) / ABL_ELO_SCALE)));
+};
+
+// line-up with the position that night: in goal (slot 0 or role gk) = GK; a keeper playing outfield counts as MID
+const ablLineup = (mid) => db.prepare(`SELECT l.player_id, l.team, l.slot, a.role, p.position, p.is_guest, p.ability_locked FROM lineups l
+  JOIN players p ON p.id=l.player_id LEFT JOIN attendance a ON a.match_id=l.match_id AND a.player_id=l.player_id WHERE l.match_id=?`).all(mid)
+  .map((l) => ({ ...l, pos: l.slot === 0 || l.role === 'gk' ? 'GK' : l.position === 'GK' ? 'MID' : l.position }));
+
+// per-match facts the stats term needs (cached per run in ctx.facts)
+const abilityFacts = (ctx, m) => {
+  if (ctx.facts.has(m.id)) return ctx.facts.get(m.id);
+  const goals = db.prepare('SELECT team, scorer_id, assist_id, own_goal FROM goals WHERE match_id=?').all(m.id);
+  const live = goals.filter((g) => g.team === 'A').length === m.score_a && goals.filter((g) => g.team === 'B').length === m.score_b;
+  const timed = !!(m.clock_started && m.kicked_off_at);
+  let hours = null;
+  if (timed) { const { start, end } = matchSpan(m, ctx.R); hours = (end - start) / 3600e3; }
+  const players = ablLineup(m.id).map((l) => ({ ...l,
+    x: goals.filter((g) => g.scorer_id === l.player_id && !g.own_goal).length + 0.5 * goals.filter((g) => g.assist_id === l.player_id).length
+      - goals.filter((g) => g.scorer_id === l.player_id && g.own_goal).length,
+    ga: l.team === 'A' ? m.score_b : m.score_a }));
+  const f = { m, live, timed, players, gaRate: timed && live && hours > 0 ? { A: m.score_b / hours, B: m.score_a / hours } : null };
+  ctx.facts.set(m.id, f);
+  return f;
+};
+// group averages over the last ABL_GROUP_MATCHES played matches up to and including m
+const abilityGroup = (ctx, m) => {
+  const i = ctx.played.findIndex((x) => x.id === m.id);
+  const list = ctx.played.slice(Math.max(0, i - ABL_GROUP_MATCHES + 1), i + 1).map((x) => abilityFacts(ctx, x));
+  const xs = { FWD: [], MID: [] }, gas = [];
+  for (const f of list) {
+    if (f.live) for (const p of f.players) if (xs[p.pos]) xs[p.pos].push(p.x);
+    if (f.gaRate) gas.push(f.gaRate.A, f.gaRate.B);
+  }
+  const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
+  return { x: { FWD: mean(xs.FWD), MID: mean(xs.MID) }, ga: mean(gas) };
+};
+// picks: share per player = best of (votes for them ÷ votes cast) over the three kinds; null = fewer than 4 voters
+const pickShares = (mid, standIn) => {
+  const rows = validPicks(mid);
+  const voters = new Set(rows.map((r) => r.voter_id)).size;
+  if (rows.length || !standIn) {
+    if (voters < ABL_MIN_VOTERS) return null;
+    const tot = {}, by = {};
+    for (const r of rows) { tot[r.kind] = (tot[r.kind] || 0) + 1; const k = r.kind + ':' + r.player_id; by[k] = (by[k] || 0) + 1; }
+    return { source: 'picks', voters, share: (pid) => Math.max(0, ...Object.keys(tot).map((k) => (by[k + ':' + pid] || 0) / tot[k])) };
+  }
+  // dry-run stand-in before real picks exist: MOTM vote share, or the team-mate rating vs the match average
+  // (1 point above the average ≈ a 30 % pick share)
+  const mv = db.prepare('SELECT voter_id, player_id FROM motm_votes WHERE match_id=?').all(mid);
+  const rt = matchRatings(mid);
+  const raters = db.prepare('SELECT COUNT(DISTINCT rater_id) AS n FROM ratings WHERE match_id=?').get(mid).n;
+  const n = Math.max(mv.length, raters);
+  if (n < ABL_MIN_VOTERS) return null;
+  const avgAll = rt.length ? rt.reduce((x, r) => x + r.avg, 0) / rt.length : null;
+  return { source: 'stand-in', voters: n, share: (pid) => {
+    const motm = mv.length ? mv.filter((v) => v.player_id === pid).length / mv.length : 0;
+    const r = rt.find((x) => x.player_id === pid);
+    return Math.max(motm, r && avgAll != null ? clamp(0.15 + (r.avg - avgAll) * 0.15, 0, 1) : 0);
+  } };
+};
+const pickTerm = (shares, pid) => (shares ? clamp(shares.share(pid) * 2 - 0.3, -0.3, 1) : null);
+const resultTerm = (m, team, ea) => {
+  const f = team === 'A' ? m.score_a : m.score_b, a = team === 'A' ? m.score_b : m.score_a;
+  const actual = f > a ? 1 : f < a ? 0 : 0.5;
+  return clamp((actual - (team === 'A' ? ea : 1 - ea)) * 2, -1, 1);
+};
+const statTerm = (facts, group, p) => {
+  if (!facts.live) return null; // no live goals: skipped
+  if (p.pos === 'FWD' || p.pos === 'MID') return clamp((p.x - group.x[p.pos]) / 1.5, -1, 1);
+  const def = facts.gaRate && group.ga > 0 ? clamp((group.ga - facts.gaRate[p.team]) / group.ga, -1, 1) : 0;
+  if (p.pos === 'DEF') return def;
+  // GK: −0.2 when he conceded 2+ more than the other keeper
+  const other = facts.players.find((q) => q.pos === 'GK' && q.team !== p.team);
+  return clamp(def + (other && p.ga >= other.ga + 2 ? -0.2 : 0), -1, 1);
+};
+const abilityDelta = (terms, W = abilityWeights()) => {
+  let sw = 0, s = 0;
+  for (const k of ['pick', 'result', 'stat']) if (terms[k] != null) { sw += W[k]; s += W[k] * terms[k]; }
+  return sw > 0 ? r4(W.k * s / sw) : 0;
+};
+const abilityCtx = () => ({ R: pointRules(), W: abilityWeights(), played: playedMatchList(), facts: new Map() });
+// played matches per player up to and including m (min 3 before ability moves)
+const gamesUpTo = (ctx, m) => {
+  const i = ctx.played.findIndex((x) => x.id === m.id), n = {};
+  for (const x of ctx.played.slice(0, i + 1)) for (const p of abilityFacts(ctx, x).players) n[p.player_id] = (n[p.player_id] || 0) + 1;
+  return n;
+};
+// every line-up player's terms and delta for one match
+const computeAbility = (ctx, m, ea, standIn = false) => {
+  const facts = abilityFacts(ctx, m), group = abilityGroup(ctx, m), shares = pickShares(m.id, standIn), games = gamesUpTo(ctx, m);
+  return { shares, rows: facts.players.map((p) => {
+    const terms = { pick: pickTerm(shares, p.player_id), result: resultTerm(m, p.team, ea), stat: statTerm(facts, group, p) };
+    return { player_id: p.player_id, team: p.team, pos: p.pos, locked: !!p.ability_locked, guest: !!p.is_guest,
+      games: games[p.player_id] || 0, ...terms, delta: abilityDelta(terms, ctx.W) };
+  }) };
+};
+const abilityMoves = (r) => !r.guest && r.games >= ABL_MIN_GAMES;
+
+// news when a whole number is crossed (once per player and number and direction), only for recent matches
+const abilityNews = (pid, before, after, m) => {
+  // up: reached a whole number n (before < n <= after); down: went below one (after < n < before). Leaving the admin's
+  // starting number (7 → 6.9) isn't a crossing.
+  const upN = Math.floor(after + 1e-9), downN = Math.ceil(before - 1e-9) - 1;
+  const up = upN > before + 1e-9, down = downN > after + 1e-9 && downN < before - 1e-9;
+  if (!up && !down) return;
+  const fa = upN, fb = downN;
+  const end = m.ended_at ? Date.parse(m.ended_at) : Date.parse(m.starts_at);
+  if (Date.now() - end > 7 * 864e5 + RATE_HOURS * 3600e3) return;
+  const name = pnameOf(pid);
+  // shown values are cut (not rounded) to 1 decimal so each stays on its side of the crossed number: 6.04 → 5.97 reads
+  // "6.0 → 5.9", never "6 → 6"; if they'd still look equal the new value gets 2 decimals
+  const cut = (x, d) => Math.floor(x * 10 ** d + 1e-9) / 10 ** d;
+  const ov = cut(before, 1);
+  let nv = cut(after, 1);
+  if (nv === ov) nv = cut(after, 2);
+  db.prepare(`INSERT OR IGNORE INTO news(kind, title, body, player_id, old_val, new_val, match_id, ukey) VALUES('ability',?,?,?,?,?,?,?)`)
+    .run(up ? `ABILITY UP: ${name.toUpperCase()} REACHES ${fa}` : `ABILITY DOWN: ${name.toUpperCase()} BELOW ${fb}`,
+      'Moved by itself: picks, results and stats of the last games.', pid, ov, nv, m.id, `abl:${pid}:${up ? fa : '-' + fb}`);
+};
+// match order key (same order as playedMatchList) and the player's starting value
+const matchKey = (m) => `${m.starts_at}#${String(m.id).padStart(10, '0')}`;
+const lastLoggedKey = (pid) => {
+  const m = db.prepare(`SELECT m.starts_at, m.id FROM ability_log l JOIN matches m ON m.id=l.match_id WHERE l.player_id=?
+    ORDER BY m.starts_at DESC, m.id DESC LIMIT 1`).get(pid);
+  return m ? matchKey(m) : null;
+};
+const ablAbsorbed = (p, m) => p.ability_base_key != null && matchKey(m) <= p.ability_base_key;
+const ensureAbilityBase = (p) => {
+  if (p.ability_base != null) return p;
+  const key = lastLoggedKey(p.id);
+  db.prepare('UPDATE players SET ability_base=?, ability_base_key=? WHERE id=?').run(p.rating, key, p.id);
+  return { ...p, ability_base: p.rating, ability_base_key: key };
+};
+// rating = base, then each logged match delta after the base key in match order, clamped 0–10 as it goes
+const rebuildAbility = (pid) => {
+  let p = db.prepare('SELECT * FROM players WHERE id=?').get(pid);
+  if (!p || p.ability_locked) return;
+  p = ensureAbilityBase(p);
+  let v = p.ability_base;
+  for (const l of db.prepare(`SELECT l.id, l.delta, l.before, l.after, m.starts_at, m.id AS mid FROM ability_log l
+    JOIN matches m ON m.id=l.match_id WHERE l.player_id=? ORDER BY m.starts_at, m.id`).all(pid)) {
+    if (ablAbsorbed(p, { id: l.mid, starts_at: l.starts_at })) continue;
+    const after = r4(clamp(v + (l.delta ?? l.after - l.before), 0, 10));
+    db.prepare('UPDATE ability_log SET before=?, after=? WHERE id=?').run(v, after, l.id);
+    v = after;
+  }
+  db.prepare('UPDATE players SET rating=? WHERE id=?').run(v, pid);
+};
+const markApplied = (mid) => db.prepare(`UPDATE matches SET ability_applied_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).run(mid);
+const applyAbility = (mid, ctx = abilityCtx()) => {
+  const m = db.prepare('SELECT * FROM matches WHERE id=?').get(mid);
+  if (!m || m.status !== 'played' || m.score_a == null || m.score_b == null) return 0;
+  if (!abilityAuto()) { markApplied(mid); return 0; } // OFF: the match is handled, nothing moves
+  let ea = m.expected_a;
+  if (ea == null) { ea = expectedA(mid); db.prepare('UPDATE matches SET expected_a=? WHERE id=?').run(ea, mid); }
+  let n = 0;
+  const get = db.prepare('SELECT * FROM players WHERE id=?');
+  for (const r of computeAbility(ctx, m, ea).rows) {
+    if (!abilityMoves(r)) continue;
+    const p = get.get(r.player_id);
+    if (!p || p.ability_locked || ablAbsorbed(p, m)) continue;
+    db.prepare('DELETE FROM ability_log WHERE player_id=? AND match_id=?').run(r.player_id, mid);
+    db.prepare('INSERT INTO ability_log(player_id, match_id, before, after, delta, pick_term, result_term, stat_term) VALUES(?,?,?,?,?,?,?,?)')
+      .run(r.player_id, mid, p.rating, p.rating, r.delta, r.pick == null ? null : r4(r.pick), r4(r.result), r.stat == null ? null : r4(r.stat));
+    rebuildAbility(r.player_id); // fills before/after of this (and any later) match and sets players.rating
+    const l = db.prepare('SELECT before, after FROM ability_log WHERE player_id=? AND match_id=?').get(r.player_id, mid);
+    abilityNews(r.player_id, l.before, l.after, m);
+    n++;
+  }
+  markApplied(mid);
+  return n;
+};
+// undo one match's moves (locked players keep theirs: a lock freezes the number; matches already inside the admin's
+// starting number are left alone)
+const revertAbility = (mid) => {
+  const m = db.prepare('SELECT * FROM matches WHERE id=?').get(mid);
+  for (const l of db.prepare('SELECT id, player_id FROM ability_log WHERE match_id=?').all(mid)) {
+    const p = db.prepare('SELECT * FROM players WHERE id=?').get(l.player_id);
+    if (!p || p.ability_locked || (m && ablAbsorbed(p, m))) continue;
+    db.prepare('DELETE FROM ability_log WHERE id=?').run(l.id);
+    rebuildAbility(l.player_id);
+  }
+};
+// goals / full time / line-up of a handled match changed: undo and redo its move (only while auto is ON)
+const reapplyAbility = (mid) => {
+  if (!abilityAuto()) return;
+  const m = db.prepare('SELECT * FROM matches WHERE id=?').get(mid);
+  if (!m || !m.ability_applied_at) return;
+  revertAbility(mid);
+  db.prepare('UPDATE matches SET ability_applied_at=NULL WHERE id=?').run(mid);
+  if (pickWindowClosed(m)) applyAbility(mid);
+};
+// every 5 min + after full time: handle played matches whose pick window has closed
+const abilityTick = () => {
+  for (const m of db.prepare(`SELECT * FROM matches WHERE status='played' AND score_a IS NOT NULL AND score_b IS NOT NULL
+    AND ability_applied_at IS NULL ORDER BY starts_at, id`).all()) if (pickWindowClosed(m)) applyAbility(m.id);
+};
+// admin "Recompute season": undo every logged match move, then replay all finished matches in order (OFF: just undo)
+// Every unlocked player goes back to ability_base; locked players and matches inside the base keep their log rows.
+const recomputeAbility = () => {
+  db.exec('BEGIN');
+  try {
+    for (let p of db.prepare('SELECT * FROM players WHERE ability_locked=0').all()) {
+      p = ensureAbilityBase(p);
+      for (const l of db.prepare(`SELECT l.id, m.starts_at, m.id AS mid FROM ability_log l JOIN matches m ON m.id=l.match_id
+        WHERE l.player_id=?`).all(p.id))
+        if (!ablAbsorbed(p, { id: l.mid, starts_at: l.starts_at })) db.prepare('DELETE FROM ability_log WHERE id=?').run(l.id);
+      db.prepare('UPDATE players SET rating=? WHERE id=?').run(p.ability_base, p.id);
+    }
+    db.prepare('UPDATE matches SET ability_applied_at=NULL').run();
+    const ctx = abilityCtx();
+    let moves = 0;
+    for (const m of ctx.played) if (pickWindowClosed(m)) moves += applyAbility(m.id, ctx);
+    db.exec('COMMIT');
+    return moves;
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+};
+// an admin typed a number: it becomes the new starting value (base); matches already moved for this player stay inside it
+const logManualAbility = (pid, before, after) => {
+  db.prepare('INSERT INTO ability_log(player_id, match_id, before, after) VALUES(?,NULL,?,?)').run(pid, before, after);
+  db.prepare('UPDATE players SET rating=?, ability_base=?, ability_base_key=? WHERE id=?').run(after, after, lastLoggedKey(pid), pid);
+};
+// sum of the moves over the player's last 5 matches (for ▲ / ▼)
+const abilityTrend = (pid) => r2(db.prepare(`SELECT COALESCE(SUM(after - before), 0) AS s FROM (SELECT l.after, l.before FROM ability_log l
+  JOIN matches m ON m.id=l.match_id WHERE l.player_id=? ORDER BY m.starts_at DESC, m.id DESC LIMIT 5)`).get(pid).s);
+// profile: "picked best defender in 4 of the last 6 · teams won 60 % · 4 goals against per hour vs group 6"
+const abilityWhy = (pid) => {
+  const p = db.prepare('SELECT rating, position, ability_locked FROM players WHERE id=?').get(pid);
+  const logs = db.prepare(`SELECT l.*, m.score_a, m.score_b FROM ability_log l JOIN matches m ON m.id=l.match_id
+    WHERE l.player_id=? ORDER BY m.starts_at DESC, m.id DESC LIMIT 5`).all(pid);
+  const out = { rating: r1(p.rating), locked: !!p.ability_locked, trend: r2(logs.reduce((x, l) => x + l.after - l.before, 0)), n: logs.length, why: '' };
+  if (!logs.length) return out;
+  const parts = [], N = logs.length;
+  // picks: the kind they got most votes in, and in how many of these matches they were the top pick
+  const votes = { attack: 0, defence: 0, keeper: 0 }, tops = { attack: 0, defence: 0, keeper: 0 };
+  for (const l of logs) {
+    const valid = validPicks(l.match_id);
+    for (const kind of Object.keys(votes)) {
+      const n = {};
+      for (const r of valid) if (r.kind === kind) n[r.player_id] = (n[r.player_id] || 0) + 1;
+      const mine = n[pid] || 0;
+      votes[kind] += mine;
+      if (mine && mine === Math.max(...Object.values(n))) tops[kind]++;
+    }
+  }
+  // the kind they were top pick in most often ("picked best defender in 2 of the last 5"); never "in 0 of": with
+  // votes but no top spot it says "got votes for best defender"
+  const label = { attack: 'attacker', defence: 'defender', keeper: 'keeper' };
+  const kinds = Object.keys(votes);
+  const topKind = kinds.filter((k) => tops[k] > 0).sort((a, b) => tops[b] - tops[a] || votes[b] - votes[a])[0];
+  const voteKind = kinds.filter((k) => votes[k] > 0).sort((a, b) => votes[b] - votes[a])[0];
+  if (topKind) parts.push(`picked best ${label[topKind]} in ${tops[topKind]} of the last ${N}`);
+  else if (voteKind) parts.push(`got votes for best ${label[voteKind]}`);
+  const lineup = Object.fromEntries(db.prepare(`SELECT match_id, team FROM lineups WHERE player_id=? AND match_id IN (${logs.map(() => '?').join(',')})`)
+    .all(pid, ...logs.map((l) => l.match_id)).map((r) => [r.match_id, r.team]));
+  const won = logs.filter((l) => { const t = lineup[l.match_id]; return t && (t === 'A' ? l.score_a > l.score_b : l.score_b > l.score_a); }).length;
+  parts.push(`teams won ${Math.round(won / N * 100)} %`);
+  if (p.position === 'DEF' || p.position === 'GK') {
+    const ctx = abilityCtx(), mine = [], grp = [];
+    for (const l of logs) {
+      const m = ctx.played.find((x) => x.id === l.match_id); if (!m) continue;
+      const f = abilityFacts(ctx, m); if (!f.gaRate || !lineup[m.id]) continue;
+      mine.push(f.gaRate[lineup[m.id]]); grp.push(abilityGroup(ctx, m).ga);
+    }
+    const avg = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+    if (mine.length) parts.push(`${r1(avg(mine))} goals against per hour vs group ${r1(avg(grp))}`);
+  }
+  out.why = parts.join(' · ');
+  return out;
+};
+// admin dry run: the last 6 played matches as if auto ability had been ON (no locks, nothing written).
+// Starts from today's numbers minus any logged moves of those matches; picks, or MOTM + old ratings as a stand-in.
+const abilityDryRun = () => {
+  const ctx = abilityCtx(), last = ctx.played.slice(-6);
+  const rmap = Object.fromEntries(db.prepare('SELECT id, rating FROM players').all().map((p) => [p.id, p.rating]));
+  const now = { ...rmap };
+  // walk the logged moves of those matches newest first, so each player ends at the value before the earliest one
+  if (last.length) for (const l of db.prepare(`SELECT l.player_id, l.before FROM ability_log l JOIN matches m ON m.id=l.match_id
+    WHERE l.match_id IN (${last.map(() => '?').join(',')}) ORDER BY m.starts_at DESC, m.id DESC`).all(...last.map((m) => m.id)))
+    rmap[l.player_id] = l.before;
+  const start = { ...rmap }, sum = {};
+  const matches = last.map((m) => {
+    const ea = m.expected_a ?? expectedA(m.id, rmap);
+    const { shares, rows } = computeAbility(ctx, m, ea, true);
+    const out = rows.map((r) => {
+      const moves = abilityMoves(r), before = rmap[r.player_id], after = moves ? r4(clamp(before + r.delta, 0, 10)) : before;
+      rmap[r.player_id] = after;
+      if (!r.guest) {
+        const s = sum[r.player_id] ||= { player_id: r.player_id, games: 0, pick: [], result: [], stat: [] };
+        s.games++; for (const k of ['pick', 'result', 'stat']) if (r[k] != null) s[k].push(r[k]);
+      }
+      return { player_id: r.player_id, name: pnameOf(r.player_id), team: r.team, pos: r.pos, moves, before: r4(before), after,
+        delta: r4(after - before), pick: r.pick == null ? null : r4(r.pick), result: r4(r.result), stat: r.stat == null ? null : r4(r.stat) };
+    });
+    return { id: m.id, starts_at: m.starts_at, score: scoreLine(m), expected_a: r4(ea), expected_stored: m.expected_a != null,
+      picks: shares ? shares.source : 'skipped', voters: shares ? shares.voters : 0, rows: out };
+  });
+  const avg = (a) => (a.length ? r4(a.reduce((x, y) => x + y, 0) / a.length) : null);
+  const players = Object.values(sum).map((s) => ({ player_id: s.player_id, name: pnameOf(s.player_id), now: r4(now[s.player_id]),
+    start: r4(start[s.player_id]), would_be: rmap[s.player_id], delta: r4(rmap[s.player_id] - start[s.player_id]), games: s.games,
+    pick: avg(s.pick), result: avg(s.result), stat: avg(s.stat) })).sort((a, b) => b.delta - a.delta || a.name.localeCompare(b.name));
+  return { weights: ctx.W, auto: abilityAuto(), matches, players };
+};
+
+route('GET', '/api/settings/ability', (req, res, { user }) => {
+  requireAdmin(user);
+  send(res, 200, { auto: abilityAuto(), weights: abilityWeights(), defaults: ABILITY_DEFAULTS });
+});
+route('PUT', '/api/settings/ability', (req, res, { user, body }) => {
+  requireAdmin(user);
+  if (body.auto !== undefined) setSetting('ability_auto', body.auto ? '1' : '0');
+  if (body.weights !== undefined) {
+    const w = {}, src = body.weights || {};
+    for (const k of Object.keys(ABILITY_DEFAULTS)) {
+      const v = src[k] === '' || src[k] == null ? ABILITY_DEFAULTS[k] : Number(src[k]);
+      if (!Number.isFinite(v) || v < 0 || v > 1) bad(`${k === 'k' ? 'K' : k + ' weight'} must be between 0 and 1`);
+      w[k] = Math.round(v * 1000) / 1000;
+    }
+    if (w.pick + w.result + w.stat <= 0) bad('At least one weight must be above 0');
+    setSetting('ability_weights', JSON.stringify(w));
+  }
+  try { abilityTick(); } catch (e) { console.error(e); }
+  send(res, 200, { auto: abilityAuto(), weights: abilityWeights(), defaults: ABILITY_DEFAULTS });
+});
+route('GET', '/api/admin/ability/dryrun', (req, res, { user }) => { requireAdmin(user); send(res, 200, abilityDryRun()); });
+route('POST', '/api/admin/ability/recompute', (req, res, { user }) => {
+  requireAdmin(user);
+  const moves = recomputeAbility();
+  send(res, 200, { ok: true, auto: abilityAuto(), moves });
+});
+// admin: set a player's ability by hand (logged as a manual entry) and/or lock it (auto moves skipped)
+route('POST', '/api/players/:id/ability', (req, res, { user, body, params }) => {
+  requireAdmin(user);
+  const p = db.prepare('SELECT * FROM players WHERE id=?').get(Number(params.id));
+  if (!p) throw new HttpError(404, 'Player not found');
+  if (body.rating != null && body.rating !== '') {
+    const v = ablVal(body.rating);
+    if (v !== p.rating) { db.prepare('UPDATE players SET rating=? WHERE id=?').run(v, p.id); logManualAbility(p.id, p.rating, v); }
+  }
+  if (body.locked !== undefined) db.prepare('UPDATE players SET ability_locked=? WHERE id=?').run(body.locked ? 1 : 0, p.id);
+  send(res, 200, { player: pubPlayer(db.prepare('SELECT * FROM players WHERE id=?').get(p.id), true), ability: abilityWhy(p.id) });
 });
 
 // ---------- match history (used by milestones, badges, rivalries) ----------
@@ -1357,6 +1879,7 @@ const refreshMilestones = (mid) => {
     }
     announceMilestones(); // posts that moved to another match
   } catch (e) { console.error(e); }
+  try { reapplyAbility(mid); abilityTick(); } catch (e) { console.error(e); } // v33: goals / full time changed → redo this match's ability move
 };
 
 // ---------- automatic milestone announcements ----------
@@ -1497,7 +2020,8 @@ const announceMotm = () => {
   }
 };
 try { announceMotm(); announceMilestones(); } catch (e) { console.error(e); }
-setInterval(() => { try { announceMotm(); announceMilestones(); } catch (e) { console.error(e); } }, 5 * 60e3);
+try { abilityTick(); } catch (e) { console.error(e); } // v33: ability moves for matches whose pick window closed
+setInterval(() => { try { announceMotm(); announceMilestones(); } catch (e) { console.error(e); } try { abilityTick(); } catch (e) { console.error(e); } }, 5 * 60e3);
 
 // ---------- routes: news ----------
 const newsRow = (n) => ({ ...n, pinned: !!n.pinned });
@@ -1741,15 +2265,16 @@ route('GET', '/api/stats', (req, res) => {
     const c = voteClosesAt(m);
     if (c && new Date() >= new Date(c)) for (const pid of motmWinners(m.id)) mMap[pid] = (mMap[pid] || 0) + 1;
     for (const [pid, x] of Object.entries(matchPoints(m, R))) {
-      const t = pMap[pid] || (pMap[pid] = { pts: 0, gk_games: 0, conceded: 0, blocks: 0 });
-      t.pts += x.pts; if (x.gk) { t.gk_games++; t.conceded += x.conceded; t.blocks += x.blocks; }
+      const t = pMap[pid] || (pMap[pid] = { pts: 0, gk_games: 0, conceded: 0, blocks: 0, def_pts: 0 });
+      t.pts += x.pts; t.def_pts += x.def_pts || 0; if (x.gk) { t.gk_games++; t.conceded += x.conceded; t.blocks += x.blocks; }
     }
   }
   send(res, 200, {
     total_played: total,
     players: rows.map((r) => ({ ...r, won: r.won || 0, drawn: r.drawn || 0, lost: r.lost || 0, gf: r.gf || 0, ga: r.ga || 0,
       signed_in: sMap[r.id]?.ins || 0, signed_out: sMap[r.id]?.outs || 0, goals: gMap[r.id] || 0, assists: aMap[r.id] || 0, motm: mMap[r.id] || 0,
-      rating: r.rating, points: r2(pMap[r.id]?.pts || 0), ppg: r.played ? r2((pMap[r.id]?.pts || 0) / r.played) : 0,
+      rating: r1(r.rating), trend: abilityTrend(r.id), def_pts: r2(pMap[r.id]?.def_pts || 0),
+      points: r2(pMap[r.id]?.pts || 0), ppg: r.played ? r2((pMap[r.id]?.pts || 0) / r.played) : 0,
       gk_games: pMap[r.id]?.gk_games || 0, conceded: pMap[r.id]?.conceded || 0, clean_blocks: pMap[r.id]?.blocks || 0,
       rtg: avgOf(rHist[r.id] || []), rated: (rHist[r.id] || []).length })),
     rules: R,

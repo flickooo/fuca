@@ -47,8 +47,13 @@ const matchMinute = (ms) => Math.max(1, Math.floor(ms / 60000) + 1);
 const matchLength = (m) => (m.ended_at && m.kicked_off_at ? Math.max(1, Math.ceil((Date.parse(m.ended_at) - Date.parse(m.kicked_off_at)) / 60000)) : null);
 const ablCls = (n) => (n >= 8 ? 'g' : n >= 6 ? 'y' : n >= 4 ? 'c' : 'r');
 // ability 0-10: number + 10-step bar
-const stars = (n) => `<span class="abl"><b class="${ablCls(n)}">${n}</b><span class="stars">${'▮'.repeat(n)}<span class="off">${'▮'.repeat(10 - n)}</span></span></span>`;
-const ablOptions = (cur) => Array.from({ length: 11 }, (_, x) => `<option value="${x}" ${x === cur ? 'selected' : ''}>${x} ${'▮'.repeat(x)}${'▯'.repeat(10 - x)}</option>`).join('');
+const stars = (n) => { const k = Math.round(n); return `<span class="abl"><b class="${ablCls(n)}">${Number.isInteger(n) ? n : fmtAbl(n)}</b><span class="stars">${'▮'.repeat(k)}<span class="off">${'▮'.repeat(10 - k)}</span></span></span>`; };
+// v33: ability can have a decimal now (moved by the ability engine): keep the current value as its own option
+const ablOptions = (cur) => (cur != null && !Number.isInteger(cur) ? `<option value="${cur}" selected>${fmtAbl(cur)} (now)</option>` : '')
+  + Array.from({ length: 11 }, (_, x) => `<option value="${x}" ${x === cur ? 'selected' : ''}>${x} ${'▮'.repeat(x)}${'▯'.repeat(10 - x)}</option>`).join('');
+// v33 ability display: one decimal, ▲ / ▼ when it moved 0.2+ over the last 5 games
+const fmtAbl = (n) => (Math.round(n * 10) / 10).toFixed(1);
+const trendArrow = (t) => (t >= 0.2 ? ' <span class="g abl-tr">▲</span>' : t <= -0.2 ? ' <span class="r abl-tr">▼</span>' : '');
 const fmtPts = (x) => (Math.round(x * 100) / 100).toString();
 const posBadge = (p) => `<span class="pos ${esc(p)}">${esc(p)}</span>`;
 // in goal this match? attendance.role ('gk' / 'out') overrides the usual position for one match
@@ -304,7 +309,7 @@ function choiceHtml(m) {
   const L = squadLists(m), st = m.my_status, mine = L.byPid[S.me.id], cap = m.capacity;
   let ms;
   if (S.me.is_spectator) ms = `<span class="c">👀 You're a spectator${st === 'watch' ? ' · watching' : ''}</span><span class="sm">${st === 'watch'
-    ? 'After the game you can vote man of the match and rate the players.' : 'Coming to the game? Tap so you can vote MOTM and rate players afterwards.'}</span>`;
+    ? 'After the game you can vote man of the match and pick the best 3.' : 'Coming to the game? Tap so you can vote MOTM and pick the best 3 afterwards.'}</span>`;
   else if (!st) {
     const free = cap - L.ins.length;
     ms = `<span class="m flash">?</span> <span class="y">Are you playing ${DAYS_FULL[dt(m.starts_at).getDay()]}?</span><span class="sm">${free > 0
@@ -370,7 +375,8 @@ function bindMatch(v, m, render) {
 
 // Admin alerts count (Home): unsent alerts + no-reply / not-rated lists
 const alertCount = (x) => (!x ? 0 : matchAlerts(x).filter((a) => !wasSent(a.key)).length
-  + (x.status === 'upcoming' && noReply(x).length ? 1 : 0) + (x.status === 'played' && x.ratings?.open && x.ratings.not_rated?.length ? 1 : 0));
+  + (x.status === 'upcoming' && noReply(x).length ? 1 : 0)
+  + (x.status === 'played' && (x.picks ? x.picks.open && x.picks.not_picked?.length : x.ratings?.open && x.ratings.not_rated?.length) ? 1 : 0));
 // Admin strip at the bottom of the match card (the WhatsApp alerts live on Home)
 function admStrip(m) {
   const open = S.home.adm;
@@ -449,7 +455,8 @@ function lastResultHtml(m) {
     motm = `<a class="lr-motm" href="#/match/${m.id}/motm"><span>★ MOTM</span><b style="font-weight:normal;color:var(--wh)">${mo.winners.map((w) => esc(pname(w))).join(' &amp; ')}</b><span class="spacer"></span><span class="dim">${n} vote${n === 1 ? '' : 's'} ›</span></a>`;
   }
   const links = [
-    m.ratings?.open && m.ratings.can_rate ? `<a class="btn" href="#/rate/${m.id}">⭐ Rate</a>` : '',
+    m.picks ? (m.picks.open && m.picks.can_pick ? `<a class="btn" href="#/rate/${m.id}">⭐ Pick 3</a>` : '')
+      : m.ratings?.open && m.ratings.can_rate ? `<a class="btn" href="#/rate/${m.id}">⭐ Rate</a>` : '',
     m.photo ? `<a class="btn ghost" href="${photoUrl(m.photo)}" target="_blank" rel="noopener">Photo</a>` : '<label class="btn ghost">+ Photo<input type="file" accept="image/*" id="photoin" hidden></label>',
     m.video_url ? `<a class="btn ghost" href="${esc(m.video_url)}" target="_blank" rel="noopener">▶ Video</a>` : '',
     `<a class="btn ghost" href="#/match/${m.id}">More ›</a>`,
@@ -692,7 +699,7 @@ async function viewMatch(id, focus) {
         ${videoPanel(m)}
         ${m.predictions ? predHtml(m) : ''}
         ${m.motm ? motmHtml(m) : ''}
-        ${m.ratings ? ratingsPanel(m) : ''}
+        ${m.picks ? picksPanel(m) : m.ratings ? ratingsPanel(m) : ''}
         <div class="panel"><div class="panel-h">Teams</div><div class="panel-b">
           ${m.lineup_published ? `<div class="btn-row"><a class="btn" href="#/tactics/${m.id}">View line-up ›</a>
               ${m.status === 'played' && m.can_edit_goals ? `<a class="btn ghost" href="#/live/${m.id}">Edit goals</a>` : ''}</div>`
@@ -740,12 +747,13 @@ function todoHtml(items) {
       t.type === 'reply' ? ['#/match', '✋', `Reply for ${DAYS_FULL[dt(t.starts_at).getDay()]}`, t.capacity - t.count_in > 0 ? `${t.capacity - t.count_in} spot${t.capacity - t.count_in > 1 ? 's' : ''} left` : 'full', true]
       : t.type === 'motm' ? [`#/match/${t.match_id}/motm`, '★', 'Vote man of the match', left(t.closes_at), hours(t.closes_at) < 24]
       : t.type === 'rate' ? [`#/rate/${t.match_id}`, '⭐', `Rate the players${t.done ? ` ${t.done}/${t.total}` : ''}`, left(t.closes_at), hours(t.closes_at) < 12]
+      : t.type === 'picks' ? [`#/rate/${t.match_id}`, '⭐', `Pick the best 3 (${t.done || 0}/3)`, left(t.closes_at), hours(t.closes_at) < 12]
       : t.type === 'poll' ? ['#/poll', '🍽', `Vote: ${t.title}`, `to ${DAYS[dt(t.closes_at).getDay()]}`, hours(t.closes_at) < 12]
       : t.type === 'email' ? ['#/email', '📧', 'Add your email', '10 sec', false]
       : [`#/match/${t.match_id}/predict`, '🔮', `Predict ${DAYS[dt(t.starts_at).getDay()]}'s score`, `${t.count} guess${t.count === 1 ? '' : 'es'}`, false];
     const urgent = (i === 0 && t.type === 'reply') || (t.closes_at && hours(t.closes_at) < 12);
     // MOTM / rate: which match (two rows of the same kind must be told apart)
-    const sub = (t.type === 'motm' || t.type === 'rate') && t.label ? `${t.label}${t.starts_at ? ` · ${fmtShort(t.starts_at)}` : ''}` : '';
+    const sub = (t.type === 'motm' || t.type === 'rate' || t.type === 'picks') && t.label ? `${t.label}${t.starts_at ? ` · ${fmtShort(t.starts_at)}` : ''}` : '';
     return `<a class="td2-r ${urgent ? 'urgent' : ''}" ${href ? `href="${href}"` : `data-todo="${t.type}"`}><span class="ti">${ico}</span><span class="tt">${esc(text)}${sub ? `<small>${esc(sub)}</small>` : ''}</span><span class="tm ${hot ? 'hot' : ''}">${esc(tm)}</span><span class="go">›</span></a>`;
   };
   return `<section class="td2"><div class="td2-h">Your to-do · ${items.length}</div>${items.map(row).join('')}</section>`;
@@ -770,10 +778,76 @@ function ratingsPanel(m) {
 }
 const ratingCls = (x) => (x >= 8 ? 'g' : x >= 6.5 ? 'y' : x >= 5 ? 'c' : 'r');
 
+// ---------- v33 picks: best attacker / defender / keeper (P312, replaces ratings for new matches) ----------
+const PICK_KINDS = [['attack', '⚔', 'Best attacker'], ['defence', '🛡', 'Best defender'], ['keeper', '🧤', 'Best keeper']];
+const picksDone = (P) => PICK_KINDS.filter(([k]) => P.mine[k] != null).length;
+const picksLeft = (iso) => { const h = (Date.parse(iso) - Date.now()) / 3.6e6; return h < 1 ? 'closes soon' : `closes in ${Math.round(h)}h`; };
+const pickTeam = (m, pid) => m.lineup.find((l) => l.player_id === pid)?.team || '';
+function pickResultsHtml(m) {
+  const P = m.picks, R = P.results;
+  if (!R) return '';
+  const any = PICK_KINDS.some(([k]) => R[k].length);
+  if (!any) return '<p class="muted" style="margin:6px 0 0">No picks were made.</p>';
+  return `<div class="pk-res">${PICK_KINDS.map(([k, ico, lbl]) => `<div class="pk-rk"><div class="pk-rh">${ico} ${esc(lbl.toUpperCase())}</div>
+    ${R[k].length ? R[k].map((r, i) => `<div class="pk-rr${i === 0 ? ' top' : ''}"><span class="dim">${i + 1}</span><span class="chip-team ${pickTeam(m, r.player_id)}"></span>
+      <a class="plink nm" href="#/player/${r.player_id}">${esc(pname(r.player_id).toUpperCase())}</a><b>${r.n} vote${r.n === 1 ? '' : 's'}</b></div>`).join('')
+      : '<div class="dim pk-rr">–</div>'}</div>`).join('')}</div>`;
+}
+function picksPanel(m) {
+  const P = m.picks;
+  const closes = `${fmtShort(P.closes_at)} ${fmtTime(P.closes_at)}`;
+  if (P.open) {
+    const done = picksDone(P);
+    return `<div class="panel" id="picks"><div class="panel-h k-ye">⭐ Picks<span class="spacer"></span><span class="sub">${P.voters}${P.eligible != null ? `/${P.eligible}` : ''} voted</span></div><div class="panel-b">
+      ${P.can_pick ? `<a class="btn ${done < 3 ? 'primary flash-soft' : 'ghost'}" href="#/rate/${m.id}" style="width:100%">${done ? `⭐ Your picks: ${done}/3 — edit ›` : '⭐ Pick the best 3 ›'}</a>` : '<span class="muted">Only players who played (or watched) can pick.</span>'}
+      <p class="dim" style="font-size:17px;margin:6px 0 0">Best attacker, defender and keeper. Open until ${closes}. Results are shown when picks close.</p>
+      ${S.me.is_admin && P.results ? `<div class="pk-adm"><div class="dim">ADMIN PREVIEW (hidden from players until close)</div>${pickResultsHtml(m)}</div>` : ''}</div></div>`;
+  }
+  return `<div class="panel" id="picks"><div class="panel-h k-gr">⭐ Picks<span class="spacer"></span><span class="sub">Votes: ${P.voters}</span></div><div class="panel-b">${pickResultsHtml(m)}</div></div>`;
+}
+function viewPicks(v, m) {
+  const head = (P) => `<div class="panel-b"><div class="y" style="text-align:center;font-size:24px">${esc(m.team_a_name.toUpperCase())} ${m.score_a ?? 0}-${m.score_b ?? 0} ${esc(m.team_b_name.toUpperCase())}</div>
+    <p class="dim" style="font-size:17px;margin:4px 0 0;text-align:center">${fmtShort(m.starts_at)}${P.open ? ` · open until ${fmtShort(P.closes_at)} ${fmtTime(P.closes_at)}` : ' · closed'}</p></div>`;
+  const back = `<div class="btn-row" style="justify-content:space-between;margin-top:12px"><a class="btn ghost" href="#/match/${m.id}">‹ Match</a></div>`;
+  const draw = () => {
+    const P = m.picks;
+    if (!P.open || !P.can_pick) {
+      v.innerHTML = `<div class="panel"><div class="panel-h ${P.open ? '' : 'k-gr'}">⭐ Picks<span class="spacer"></span><span class="sub">Votes: ${P.voters}</span></div>${head(P)}
+        <div class="panel-b">${P.open ? `<p class="muted" style="margin-top:0">Only players who played in (or watched) this match can pick.</p>${S.me.is_admin && P.results ? `<div class="pk-adm"><div class="dim">ADMIN PREVIEW</div>${pickResultsHtml(m)}</div>` : ''}`
+          : pickResultsHtml(m)}${back}</div></div>`;
+      return;
+    }
+    const { g } = goalTally(m);
+    const order = (ids) => [...ids].filter((id) => S.pmap[id]).sort((x, y) => pickTeam(m, x).localeCompare(pickTeam(m, y)) || pname(x).localeCompare(pname(y)));
+    const btn = (k, pid) => { const me = pid === S.me.id, on = P.mine[k] === pid;
+      return `<button class="pk-b ${on ? 'on' : ''}" data-k="${k}" data-pid="${pid}" ${me ? 'disabled' : ''}><span class="chip-team ${pickTeam(m, pid)}"></span><span class="nm">${esc(pname(pid).toUpperCase())}</span>${g[pid] ? `<span class="gl">${'⚽'.repeat(Math.min(g[pid], 3))}</span>` : ''}${on ? '<span class="ck">✓</span>' : ''}</button>`; };
+    const section = ([k, ico, lbl]) => { const ids = order(k === 'keeper' ? P.keepers : P.outfield);
+      return `<div class="pk-sec"><div class="pk-h">${ico} ${esc(lbl.toUpperCase())}<span class="spacer"></span><span class="${P.mine[k] != null ? 'g' : 'dim'}">${P.mine[k] != null ? '✓ picked' : 'tap one'}</span></div>
+        ${ids.length ? `<div class="pk-grid">${ids.map((pid) => btn(k, pid)).join('')}</div>` : '<p class="dim" style="margin:4px 0">Nobody to pick here.</p>'}</div>`; };
+    const done = picksDone(P);
+    v.innerHTML = `<div class="panel"><div class="panel-h k-ye">⭐ Pick the best 3<span class="spacer"></span><span class="sub">${done}/3 picks · ${picksLeft(P.closes_at)}</span></div>${head(P)}
+      <div class="panel-b"><p class="dim" style="font-size:17px;margin:0 0 4px">One tap saves, tap again to clear. Any player from either team, not yourself. Private until picks close.</p>
+      ${PICK_KINDS.map(section).join('')}
+      ${S.me.is_admin && P.results ? `<div class="pk-adm"><div class="dim">ADMIN PREVIEW (hidden from players until close)</div>${pickResultsHtml(m)}</div>` : ''}
+      <div class="btn-row" style="justify-content:space-between;margin-top:12px"><a class="btn ghost" href="#/match/${m.id}">‹ Match</a>
+        <a class="btn ${done >= 3 ? 'primary' : ''}" href="#/match/${m.id}">${done >= 3 ? '✓ Done' : `Done (${done}/3)`}</a></div></div></div>`;
+    $$('.pk-b[data-k]', v).forEach((b) => (b.onclick = async () => {
+      const k = b.dataset.k, pid = Number(b.dataset.pid);
+      const val = m.picks.mine[k] === pid ? null : pid;
+      const prev = m.picks.mine[k];
+      m.picks.mine[k] = val; draw();
+      try { const r = await api('POST', `/api/matches/${m.id}/picks`, { [k]: val }); m = r.match; draw(); toast(val == null ? 'Cleared' : 'Saved'); }
+      catch (e) { m.picks.mine[k] = prev; draw(); fail(e); }
+    }));
+  };
+  draw();
+}
+
 async function viewRate(id) {
   const v = mount('match');
   await loadPlayers();
   let m = (await api('GET', `/api/matches/${id}`)).match;
+  if (m.picks) return viewPicks(v, m);          // v33: matches ended from 10 Dec 2026 on use picks
   const R = m.ratings;
   if (!R || !R.open || !R.can_rate) {
     v.innerHTML = `<div class="panel"><div class="panel-h">Rate the players</div><div class="empty-state"><div class="ico">${!R ? 'NOT YET' : !R.open ? 'CLOSED' : 'PLAYERS ONLY'}</div>
@@ -1290,7 +1364,7 @@ function newsItem(n, full) {
   if (n.kind === 'ability') {
     const up = n.new_val > n.old_val;
     head = `<span class="${up ? 'g' : 'r'}">${up ? '▲' : '▼'} ${up ? 'ABILITY UP' : 'ABILITY DOWN'}</span>`;
-    bodyHtml = `<div class="nabl"><a class="plink" href="#/player/${n.player_id}">${esc((who?.name || n.title.split(': ')[1] || '').toUpperCase())}</a>
+    bodyHtml = `<div class="nabl"><a class="plink" href="#/player/${n.player_id}">${esc((who?.name || (n.title.split(': ')[1] || '').replace(/ (REACHES|BELOW) \d+$/, '')).toUpperCase())}</a>
       <span class="${ablCls(n.old_val)}">${n.old_val}</span> <span class="w">→</span> <b class="${ablCls(n.new_val)}">${n.new_val}</b></div>` + bodyHtml;
   } else if (n.kind === 'motm') {
     head = `<span class="m">★ MAN OF THE MATCH</span>`;
@@ -1342,6 +1416,24 @@ function newsShare(n) {
 // ---------- what's new in the app (P190) ----------
 // Newest first. `en` is shown on the page, `sr` goes into the WhatsApp message (Serbian latin, no diacritics).
 const UPDATES = [
+  { date: '2026-12-10', title: 'Defence points and ability that moves by itself', en: [
+    '🛡 Defenders now earn points like keepers, at half the rate: +0.125 for every 5 minutes without conceding, −0.125 per goal against (never below 0 for a match). Only when ▶ Kick off was used and the goals were recorded live. New DEF column in the table.',
+    'Ability can now move by itself after every game, a little at a time (max ±0.25): picks of the best players, the result against what the teams\' strength expected, and stats for your position. It shows with one decimal and ▲ / ▼ in the table.',
+    'Your profile says why: e.g. "picked best defender in 2 of the last 5 · teams won 60 % · 3.1 goals against per hour vs group 3.5". Admins switch it on and can lock a player\'s ability.',
+  ], sr: [
+    '🛡 Odbrambeni igraci sada dobijaju poene kao golmani, upola manje: +0.125 za svakih 5 minuta bez primljenog gola, −0.125 po primljenom golu (nikad ispod 0 za mec). Samo kad je pritisnut ▶ Kick off i golovi upisivani uzivo. Nova kolona DEF u tabeli.',
+    'Sposobnost (ability) moze sama da se menja posle svake utakmice, malo po malo (najvise ±0.25): glasovi za najbolje igrace, rezultat u odnosu na ocekivani po jacini timova i statistika za tvoju poziciju. Prikazuje se sa jednom decimalom i ▲ / ▼ u tabeli.',
+    'Na profilu pise zasto: npr. "izabran za najboljeg odbrambenog 2 od poslednjih 5 · timovi pobedili 60 % · 3.1 primljenih gola po satu, grupa 3.5". Admini ga ukljucuju i mogu da zakljucaju necije ability.',
+  ] },
+  { date: '2026-12-10', title: 'Pick the best 3 instead of ratings', en: [
+    'After full time you no longer rate everyone 1–10. Instead pick three players: ⚔ best attacker, 🛡 best defender and 🧤 best keeper (either team, not yourself).',
+    'One tap each, changeable for 72 hours. Picks are private; the top 3 per category show on the match page when voting closes.',
+    'Older matches keep their ratings as they were.',
+  ], sr: [
+    'Posle utakmice vise ne ocenjujete sve od 1 do 10. Umesto toga birate tri igraca: ⚔ najbolji napadac, 🛡 najbolji odbrambeni i 🧤 najbolji golman (iz oba tima, ne sebe).',
+    'Jedan klik za svaki, moze da se menja 72 sata. Glasovi su tajni; prva 3 po kategoriji se vide na strani meca kad glasanje zavrsi.',
+    'Stari mecevi zadrzavaju svoje ocene.',
+  ] },
   { date: '2026-12-10', title: 'Home and Match are now separate pages', en: [
     'New Home page (P100, the red tab): your to-do, a short line about the next match, the last result, an open poll, this season\'s leaders and the latest news.',
     'The Match page (green tab) is just the next match: IN / OUT / WATCH, teams, score prediction and the squad.',
@@ -1897,7 +1989,7 @@ function shareReport(m) {
 async function viewProfile(id) {
   const v = mount('stats');
   await loadPlayers();
-  const { player: p, totals: t, games, ability_history: ah, ratings: rt = {}, badges = [], best_mates = [], worst_mate, nemesis, victim } = await api('GET', `/api/players/${id}/profile`);
+  const { player: p, totals: t, games, ability_history: ah, ability: ab = null, ratings: rt = {}, badges = [], best_mates = [], worst_mate, nemesis, victim } = await api('GET', `/api/players/${id}/profile`);
   const form = games.slice(0, 5);
   const chip = (r) => `<span class="res res-${r}">${r}</span>`;
   const tile = (n, l, cls = '') => `<div class="tile"><div class="n ${cls}">${n}</div><div class="l">${l}</div></div>`;
@@ -1905,12 +1997,16 @@ async function viewProfile(id) {
   <div class="panel"><div class="panel-h">${esc(p.name)}${p.is_guest ? ' <span class="tag guest">GUEST</span>' : ''}${p.is_spectator ? ' <span class="tag spec">👀 SPECTATOR</span>' : ''}<span class="spacer"></span><span class="sub">${esc(p.position)}</span></div>
     <div class="panel-b">
       <div class="form-line"><span class="c">FORM</span> ${form.length ? form.map((g) => chip(g.result)).join('') : '<span class="dim">no games yet</span>'}</div>
+      ${ab && !p.is_spectator ? `<div class="abl-line"><span class="c">ABILITY</span> <b class="${ablCls(ab.rating)}">${fmtAbl(ab.rating)}</b>${trendArrow(ab.trend)}${ab.locked && S.me.is_admin ? ' 🔒' : ''}
+        ${ab.n ? `<span class="dim">(${(() => { const t = Math.round(ab.trend * 10) / 10; return t ? `${t > 0 ? '+' : ''}${t.toFixed(1)}` : '±0.0'; })()} in the last ${ab.n})</span>` : ''}
+        ${ab.why ? `<div class="abl-why"><span class="c">WHY</span> ${esc(ab.why)}</div>` : ''}</div>` : ''}
       <div class="tiles">
-        ${tile(fmtPts(t.points), 'Points', 'y')}${tile(t.played ? fmtPts(t.ppg) : '–', 'Pts/game', 'g')}${tile(`<span class="${ablCls(p.rating)}">${p.rating}</span>`, 'Ability')}${tile(rt.avg != null ? `<span class="${ratingCls(rt.avg)}">${rt.avg.toFixed(1)}</span>` : '–', `Rating${rt.games ? ` (${rt.games})` : ''}`)}
+        ${tile(fmtPts(t.points), 'Points', 'y')}${tile(t.played ? fmtPts(t.ppg) : '–', 'Pts/game', 'g')}${tile(`<span class="${ablCls(p.rating)}">${fmtAbl(p.rating)}</span>`, 'Ability')}${tile(rt.avg != null ? `<span class="${ratingCls(rt.avg)}">${rt.avg.toFixed(1)}</span>` : '–', `Rating${rt.games ? ` (${rt.games})` : ''}`)}
         ${tile(t.played, 'Apps')}${tile(t.goals, 'Goals', 'y')}${tile(t.assists, 'Assists', 'c')}${tile(t.motm, 'MOTM ★', 'm')}
         ${tile(t.win_pct + '%', 'Win rate', 'g')}${tile(`${t.won}-${t.drawn}-${t.lost}`, 'W-D-L', 'wdl')}
         ${t.played ? tile(((t.goals) / t.played).toFixed(1), 'Goals/game', 'y') : ''}${p.is_guest ? '' : tile(t.signed_in, 'Sign-ups')}
       </div>
+      ${t.def_games ? `<p class="abl-def"><span class="c">🛡 DEFENCE POINTS</span> <b class="g">${fmtPts(t.def_pts)}</b> <span class="dim">in ${t.def_games} game${t.def_games === 1 ? '' : 's'} as DEF</span></p>` : ''}
       ${t.own_goals ? `<p class="r" style="margin:0">Own goals: ${t.own_goals} 🙈</p>` : ''}
       ${ah && ah.length ? `<div class="c" style="margin-top:8px">ABILITY HISTORY</div>${ah.map((h) => `<div class="ahist"><span class="dim">${fmtShort(h.created_at)}</span>
         <span class="${ablCls(h.old_val)}">${h.old_val}</span> → <b class="${ablCls(h.new_val)}">${h.new_val}</b> <span class="${h.new_val > h.old_val ? 'g' : 'r'}">${h.new_val > h.old_val ? '▲' : '▼'}</span>
@@ -1989,7 +2085,14 @@ const wasSent = (k) => { try { return !!localStorage.getItem(sentKey(k)); } catc
 const markSent = (k) => { try { localStorage.setItem(sentKey(k), '1'); } catch {} };
 const firstName = (n) => n.trim().split(/\s+/)[0];
 
+// Serbian date for WhatsApp texts, e.g. "13.12. u 21:05"
+const srDate = (iso) => { const d = dt(iso); return `${d.getDate()}.${d.getMonth() + 1}. u ${fmtTime(iso)}`; };
 function matchAlerts(m) {
+  if (m.status === 'played' && m.picks) {     // v33 picks (new matches)
+    if (!m.picks.open) return [];
+    return [{ key: `${m.id}-picks`, icon: '⭐', title: 'PICKS OPEN', text:
+      `⭐ Glasanje za najbolje igrace (napad, odbrana, golman) je otvoreno do ${srDate(m.picks.closes_at)}: ${location.origin}/#/rate/${m.id}` }];
+  }
   if (m.status === 'played' && m.ratings?.open) {
     const c = `${fmtShort(m.ratings.closes_at)} ${fmtTime(m.ratings.closes_at)}`;
     return [{ key: `${m.id}-rate`, icon: '⭐', title: 'RATINGS OPEN', text:
@@ -2028,7 +2131,8 @@ function noReply(m) {
 function alertsHtml(m) {
   const alerts = matchAlerts(m);
   const nr = m.status === 'upcoming' ? noReply(m) : [];
-  const nrt = m.status === 'played' && m.ratings?.open ? m.ratings.not_rated.map((id) => S.pmap[id]).filter(Boolean) : [];
+  const nrt = m.status !== 'played' ? [] : m.picks ? (m.picks.open ? (m.picks.not_picked || []).map((id) => S.pmap[id]).filter(Boolean) : [])
+    : m.ratings?.open ? m.ratings.not_rated.map((id) => S.pmap[id]).filter(Boolean) : [];
   if (!alerts.length && !nr.length && !nrt.length) return '';
   return `<div class="panel alerts"><div class="panel-h k-ma">📣 WhatsApp alerts<span class="spacer"></span><span class="sub">admins only</span></div><div class="panel-b">
     ${alerts.map((x) => { const sent = wasSent(x.key); return `<div class="alert ${sent ? 'sent' : 'new'}">
@@ -2038,7 +2142,7 @@ function alertsHtml(m) {
     ${nr.length ? `<div class="alert"><div class="ah"><span>💬 ${nr.length} HAVEN'T REPLIED</span></div>
       <div class="dim" style="font-size:17px">${nr.map((p) => esc(p.name)).join(', ')}</div>
       <div class="btn-row" style="margin-top:6px"><button class="btn sm primary" id="nudge">💬 Message them one by one</button><button class="btn sm" id="nudgegroup">📋 Post list to group</button></div></div>` : ''}
-    ${nrt.length ? `<div class="alert"><div class="ah"><span>⭐ ${nrt.length} HAVEN'T RATED YET</span></div>
+    ${nrt.length ? `<div class="alert"><div class="ah"><span>⭐ ${nrt.length} HAVEN'T ${m.picks ? 'PICKED' : 'RATED'} YET</span></div>
       <div class="dim" style="font-size:17px">${nrt.map((p) => esc(p.name)).join(', ')}</div>
       <div class="btn-row" style="margin-top:6px"><button class="btn sm primary" id="nudgerate">💬 Message them one by one</button></div></div>` : ''}
   </div></div>`;
@@ -2054,7 +2158,9 @@ function bindAlerts(root, m, rerender) {
   const ng = $('#nudgegroup', root);
   if (ng) ng.onclick = () => waOpen(`📋 *Football ${when}* — ${ins}/${m.capacity} in.\nStill waiting for: ${noReply(m).map((p) => p.name).join(', ')}\nIn or out? 👉 ${url}`);
   const nr8 = $('#nudgerate', root);
-  if (nr8) nr8.onclick = () => dmModal(m.ratings.not_rated.map((id) => S.pmap[id]).filter(Boolean), `${m.id}-rdm`,
+  if (nr8 && m.picks) nr8.onclick = () => dmModal((m.picks.not_picked || []).map((id) => S.pmap[id]).filter(Boolean), `${m.id}-pdm`,
+    (p) => `Cao ${firstName(p.name)}! ⭐ Izaberi najbolje igrace sa meca ${m.team_a_name} ${m.score_a}-${m.score_b} ${m.team_b_name} (napad, odbrana, golman), otvoreno do ${srDate(m.picks.closes_at)} 👉 ${location.origin}/#/rate/${m.id}`);
+  else if (nr8) nr8.onclick = () => dmModal(m.ratings.not_rated.map((id) => S.pmap[id]).filter(Boolean), `${m.id}-rdm`,
     (p) => `Hey ${firstName(p.name)}! ⭐ Rate the players from ${fmtShort(m.starts_at)} (${m.team_a_name} ${m.score_a}-${m.score_b} ${m.team_b_name}) — takes a minute, anonymous 👉 ${location.origin}/#/rate/${m.id}`);
   const nb = $('#nudge', root);
   if (nb) nb.onclick = () => dmModal(noReply(m), `${m.id}-dm`,
@@ -2139,7 +2245,7 @@ function renderTactics(v) {
     <span class="sub">${m.team_size} v ${m.team_size}${ed ? (m.lineup_published ? ' · <b class="g">Published</b>' : ' · Draft (only admins see it)') : ''}</span></div>
     ${ed ? `<div class="panel-b btn-row" style="justify-content:space-between">
       <div class="btn-row">
-        <button class="btn" id="auto" title="Split everyone who is IN (waiting list too) into the fairest two teams (ability + recent form, keepers apart)">⚖ Auto-balance</button>
+        <button class="btn" id="auto" title="Split everyone who is IN (waiting list too) into the fairest two teams (ability, keepers apart)">⚖ Auto-balance</button>
         <button class="btn" id="shuffle" title="Another split that is just as fair">🔀 Shuffle</button>
         <button class="btn ghost" id="clear">Clear</button>
       </div>
@@ -2171,7 +2277,7 @@ function renderTactics(v) {
         <div><h4><span class="chip-team A"></span> ${esc(m.team_a_name)} subs</h4><div class="slots">${benchSlots('A')}</div></div>
         <div><h4><span class="chip-team B"></span> ${esc(m.team_b_name)} subs</h4><div class="slots">${benchSlots('B')}</div></div>
       </div>
-      <div class="strength" title="Team strength = ability mixed with recent form">
+      <div class="strength" title="Team strength = sum of abilities">
         <span>${esc(m.team_a_name.toUpperCase())} <b>${fmt1(tot)}</b></span>
         <div class="bar"><i class="a" style="width:${tot + totB ? (tot / (tot + totB)) * 100 : 50}%"></i><i class="b" style="flex:1"></i></div>
         <span><b>${fmt1(totB)}</b> ${esc(m.team_b_name.toUpperCase())}</span>
@@ -2180,14 +2286,14 @@ function renderTactics(v) {
     </div>
     <div class="side">
       <div class="panel drop-pool" id="pool"><div class="panel-h">Available players<span class="spacer"></span><span class="sub">${pool.filter((a) => !a.placed).length} unassigned</span></div>
-        <div class="table-wrap"><table class="fm"><thead><tr><th></th><th>Name</th><th class="hide-sm">Pos</th><th title="In goal or outfield this match">🧤</th><th class="hide-sm">Ability</th><th class="num" title="Ability mixed with recent form">Str</th><th>Team</th></tr></thead><tbody>
+        <div class="table-wrap"><table class="fm"><thead><tr><th></th><th>Name</th><th class="hide-sm">Pos</th><th title="In goal or outfield this match">🧤</th><th class="hide-sm">Ability</th><th class="num" title="Strength = ability">Str</th><th>Team</th></tr></thead><tbody>
         ${pool.map((a) => {
           const tm = teamOf(T, a.player_id);
           return `<tr class="${ed ? 'click' : ''} ${selPid === a.player_id ? 'sel' : ''} ${a.placed && selPid !== a.player_id ? 'placed' : ''}" data-pid="${a.player_id}" ${ed ? 'draggable="true"' : ''}>
             <td>${a.reserve ? '<span class="st res" title="Reserve">RES</span>' : '<span class="st in">IN</span>'}</td>
             <td class="name">${esc(a.p.name)}</td><td class="hide-sm">${posBadge(a.p.position)}</td>
             <td>${ed ? `<button class="gktog ${inGoal(m, a.player_id) ? 'on' : ''}" data-gk="${a.player_id}" title="Tap to switch: in goal / outfield this match">${inGoal(m, a.player_id) ? '🧤' : '⚽'}</button>` : inGoal(m, a.player_id) ? '🧤' : ''}</td><td class="hide-sm">${stars(a.p.rating)}</td>
-            <td class="num" title="${a.p.form != null && a.p.form_n >= FORM_MIN_GAMES ? `Form ${a.p.form.toFixed(1)} over ${a.p.form_n} games` : 'Not enough ratings yet — ability only'}"><span class="${ablCls(strength(a.p))}">${fmt1(strength(a.p))}</span></td>
+            <td class="num" title="Strength = ability"><span class="${ablCls(strength(a.p))}">${fmt1(strength(a.p))}</span></td>
             <td>${tm ? `<span class="chip-team ${tm[0]}"></span> ${Number(tm[1]) >= 100 ? '<span class="dim">sub</span>' : ''}` : '<span class="dim">—</span>'}</td></tr>`;
         }).join('') || '<tr><td colspan="7" class="muted">Nobody has signed up yet.</td></tr>'}
         </tbody></table></div>
@@ -2260,8 +2366,9 @@ function slotTap(T, key) {
 }
 
 const POS_ORDER = { GK: 0, DEF: 1, MID: 2, FWD: 3 };
-// Strength used for balancing: the ability you set, mixed with recent form (team-mate ratings, last 5 games)
-const FORM_WEIGHT = 0.4, FORM_MIN_GAMES = 2;
+// Strength used for balancing = ability. v33: FORM_WEIGHT 0 because form is now inside ability (the ability engine);
+// the formula is kept so form could be mixed in again (/api/players still returns form, form_n)
+const FORM_WEIGHT = 0, FORM_MIN_GAMES = 2;
 const strength = (p) => (p.form != null && p.form_n >= FORM_MIN_GAMES ? Math.round(((1 - FORM_WEIGHT) * p.rating + FORM_WEIGHT * p.form) * 10) / 10 : p.rating);
 const fmt1 = (x) => (Math.round(x * 10) / 10).toString();
 // Split the IN players into two teams as even as possible on strength. Only keepers matter for positions:
@@ -2385,7 +2492,7 @@ async function viewStats() {
   const cols = [
     ['name', 'Player', 0, 0, (r) => `<td class="name"><a class="plink" href="#/player/${r.id}">${esc(r.name)}</a></td>`],
     ['position', 'Pos', 0, 1, (r) => `<td class="hide-sm">${posBadge(r.position)}</td>`],
-    ['rating', 'Abl', 1, 0, (r) => `<td class="num"><b class="${ablCls(r.rating)}">${r.rating}</b></td>`],
+    ['rating', 'Abl', 1, 0, (r) => `<td class="num abl-cell"><b class="${ablCls(r.rating)}">${fmtAbl(r.rating)}</b>${trendArrow(r.trend || 0)}</td>`],
     ['played', 'Apps', 1, 1, (r) => `<td class="num hide-sm">${r.played}</td>`],
     ['won', 'W', 1, 1, (r) => `<td class="num hide-sm">${r.won}</td>`],
     ['drawn', 'D', 1, 1, (r) => `<td class="num hide-sm">${r.drawn}</td>`],
@@ -2393,7 +2500,7 @@ async function viewStats() {
     ['goals', 'G', 1, 0, (r) => `<td class="num y">${r.goals}</td>`],
     ['assists', 'A', 1, 0, (r) => `<td class="num c">${r.assists}</td>`],
     ['motm', '★', 1, 1, (r) => `<td class="num m hide-sm">${r.motm}</td>`],
-    ['rtg', 'Rtg', 1, 0, (r) => `<td class="num ${r.rtg != null ? ratingCls(r.rtg) : 'dim'}">${r.rtg != null ? r.rtg.toFixed(1) : '–'}</td>`],
+    ['def_pts', 'DEF', 1, 0, (r) => `<td class="num ${r.def_pts ? 'g' : 'dim'}">${r.def_pts ? fmtPts(r.def_pts) : '–'}</td>`],
     ['pct', 'Win %', 1, 1, (r) => `<td class="num hide-sm">${r.played ? r.pct + '%' : '–'}</td>`],
     ['gd', 'GD', 1, 1, (r) => `<td class="num hide-sm">${r.gd > 0 ? '+' : ''}${r.gd}</td>`],
     ['ppg', 'P/G', 1, 1, (r) => `<td class="num hide-sm">${r.played ? fmtPts(r.ppg) : '–'}</td>`],
@@ -2426,7 +2533,12 @@ async function viewStats() {
           <span>Every ${R.gk_block_minutes} min without conceding</span><b class="g">+${R.gk_clean_block}</b>
           <span>Every goal conceded</span><b class="r">${R.gk_conceded}</b>
         </div>
-        <p class="dim" style="margin:8px 0 0;font-size:17px">Keeper points only count when ▶ Kick off was used and goals were recorded live, and they never go below 0 — being in goal never costs you points. Abl = ability (0–10). Rtg = average team-mate rating (1–10). P/G = points per game. ★ = man-of-the-match wins.</p>
+        <div class="c" style="margin-top:8px">DEFENDER (DEF that night, not in goal)</div>
+        <div class="rgrid">
+          <span>Every ${R.gk_block_minutes} min without conceding</span><b class="g">+${R.def_block}</b>
+          <span>Every goal conceded</span><b class="r">${R.def_conceded}</b>
+        </div>
+        <p class="dim" style="margin:8px 0 0;font-size:17px">Keeper and defender points only count when ▶ Kick off was used and goals were recorded live, and they never go below 0 for a match. Abl = ability (0–10), ▲/▼ = it moved 0.2+ over the last 5 games. DEF = defence points. P/G = points per game. ★ = man-of-the-match wins.</p>
         ${S.me.is_admin ? '<a class="btn sm" href="#/admin/settings" style="margin-top:8px">Change rules</a>' : ''}
       </div></div>`;
     $$('th[data-k]', v).forEach((th) => (th.onclick = () => {
@@ -2499,14 +2611,14 @@ async function adminSquad(el) {
   <div class="panel"><div class="panel-h">Squad<span class="spacer"></span><span class="sub">${list.filter((p) => p.active).length} active</span>
     <button class="btn sm primary" id="add">+ Add player</button><button class="btn sm" id="addspec">+ Spectator</button><button class="btn sm" id="bulk">Bulk add</button></div>
     <div class="table-wrap"><table class="fm"><thead><tr><th>Name</th><th class="hide-sm">Phone</th><th>Pos</th><th class="hide-sm">Ability</th><th class="hide-sm"></th></tr></thead><tbody>
-    ${list.map((p) => `<tr class="click" data-id="${p.id}" style="${p.active ? '' : 'opacity:.5'}"><td class="name">${esc(p.name)}<div class="show-sm dim sub2">${esc(p.phone)} ${stars(p.rating)} ${p.is_admin ? '<span class="tag admin">ADMIN</span>' + (p.has_pin ? '' : ' <span class="r">NO PIN</span>') : ''}${p.active ? '' : ' <span class="tag">INACTIVE</span>'}</div></td><td class="dim hide-sm">${esc(p.phone)}</td>
+    ${list.map((p) => `<tr class="click" data-id="${p.id}" style="${p.active ? '' : 'opacity:.5'}"><td class="name">${esc(p.name)}${p.ability_locked ? ' <span title="Ability locked: it doesn\'t move by itself">🔒</span>' : ''}<div class="show-sm dim sub2">${esc(p.phone)} ${stars(p.rating)} ${p.is_admin ? '<span class="tag admin">ADMIN</span>' + (p.has_pin ? '' : ' <span class="r">NO PIN</span>') : ''}${p.active ? '' : ' <span class="tag">INACTIVE</span>'}</div></td><td class="dim hide-sm">${esc(p.phone)}</td>
       <td>${posBadge(p.position)}</td><td class="hide-sm">${stars(p.rating)}</td><td class="hide-sm">${p.is_admin ? '<span class="tag admin">Admin</span>' + (p.has_pin ? '' : ' <span class="r flash">NO PIN</span>') : ''} ${p.active ? '' : '<span class="tag">Inactive</span>'}</td></tr>`).join('')}
     ${specs.length ? `<tr class="divider"><td colspan="5">Spectators (${specs.length}) — can keep the live score, don't play</td></tr>
       ${specs.map((p) => `<tr class="click" data-id="${p.id}" style="${p.active ? '' : 'opacity:.5'}"><td class="name">${esc(p.name)} <span class="tag spec">👀</span><div class="show-sm dim sub2">${esc(p.phone)}</div></td><td class="dim hide-sm">${esc(p.phone)}</td><td></td><td class="hide-sm"></td><td class="hide-sm">${p.is_admin ? '<span class="tag admin">Admin</span>' : ''}</td></tr>`).join('')}` : ''}
     ${guests.length ? `<tr class="divider"><td colspan="5">Guests (${guests.length})</td></tr>
       ${guests.map((p) => `<tr class="click" data-id="${p.id}"><td class="name">${esc(p.name)} <span class="tag guest">GUEST</span></td><td class="dim hide-sm">—</td><td>${posBadge(p.position)}</td><td class="hide-sm">${stars(p.rating)}</td><td class="hide-sm"></td></tr>`).join('')}` : ''}
     </tbody></table></div>
-    <div class="panel-b muted" style="font-size:18px">Only phone numbers on this list can log in. Ability (mixed with recent form from team-mate ratings) drives Auto-balance. Tap a guest to rename them, or add their number to make them a member.</div>
+    <div class="panel-b muted" style="font-size:18px">Only phone numbers on this list can log in. Ability drives Auto-balance (it can move by itself after games: Settings → Ability; 🔒 = locked). Tap a guest to rename them, or add their number to make them a member.</div>
   </div>`;
   $$('[data-apply]', el).forEach((b) => (b.onclick = async () => {
     const p = S.pmap[b.dataset.apply], to = Number(b.dataset.to);
@@ -2558,6 +2670,7 @@ function playerForm(p, done) {
         <input type="password" name="pin" inputmode="numeric" autocomplete="new-password" placeholder="4–8 digits"></label>
       <label class="check"><input type="checkbox" name="active" ${p.active ? 'checked' : ''}> Active (can log in, shows in squad)</label>
       <label class="check"><input type="checkbox" name="is_spectator" ${p.is_spectator ? 'checked' : ''}> 👀 Spectator — doesn't play, but can log in, keep the live score and predict</label>
+      <label class="check playonly" ${p.is_spectator ? 'hidden' : ''}><input type="checkbox" name="ability_locked" ${p.ability_locked ? 'checked' : ''}> 🔒 Lock ability — it never moves by itself (you can still change it here)</label>
       </div>
       <div class="err" id="perr"></div>
       <div class="btn-row" style="justify-content:space-between">
@@ -2574,7 +2687,7 @@ function playerForm(p, done) {
       if (changed) { f.announce.checked = up; $('#anntxt', root).innerHTML = `Announce in the news: <span class="${up ? 'g' : 'r'}">${up ? '▲' : '▼'} ${p.rating} → ${nv}</span>${up ? '' : ' <span class="dim">(off by default)</span>'}`; }
     };
     busySubmit(f, async () => {
-      const body = { name: f.name.value, phone: f.phone.value, position: f.position.value, rating: Number(f.rating.value), is_admin: f.is_admin.checked, active: f.active.checked, pin: f.pin.value, is_spectator: f.is_spectator.checked };
+      const body = { name: f.name.value, phone: f.phone.value, position: f.position.value, rating: Number(f.rating.value), is_admin: f.is_admin.checked, active: f.active.checked, pin: f.pin.value, is_spectator: f.is_spectator.checked, ability_locked: f.ability_locked.checked };
       if (guest && !f.phone.value.trim()) { delete body.phone; delete body.is_admin; delete body.active; delete body.pin; delete body.is_spectator; }
       if (!isNew && Number(f.rating.value) !== p.rating) { body.announce = f.announce.checked; body.note = f.note.value; }
       try { isNew ? await api('POST', '/api/players', body) : await api('PUT', `/api/players/${p.id}`, body); close(); toast('Saved'); done(); }
@@ -2712,6 +2825,7 @@ function adminSettings(el) {
     <form id="prf"><div class="form-grid" id="prfields"><span class="dim">Loading…</span></div>
       <div class="btn-row"><button class="btn primary">Save rules</button><button type="button" class="btn ghost" id="prreset">Reset to defaults</button></div></form>
   </div></div>
+  <div class="panel" id="ablpanel"><div class="panel-h">Ability<span class="spacer"></span><span class="sub">auto</span></div><div class="panel-b"><span class="dim">Loading…</span></div></div>
   <div class="panel"><div class="panel-h">Backup</div><div class="panel-b">
     <p class="muted" style="margin-top:0">Download a copy of everything (players, matches, goals, votes). Keep it somewhere safe — once a month is plenty.</p>
     <a class="btn primary" href="/api/backup" download>Download backup</a>
@@ -2729,16 +2843,18 @@ function adminSettings(el) {
     try { await api('PUT', '/api/settings/password', { password: e.target.password.value }); e.target.reset(); toast('Group password changed'); } catch (err) { fail(err); }
   };
   const LABELS = { win: 'Win', draw: 'Draw', loss: 'Loss', goal: 'Goal', assist: 'Assist', own_goal: 'Own goal', motm: 'Man of the match',
-    gk_clean_block: 'GK: clean block', gk_block_minutes: 'GK: block length (min)', gk_conceded: 'GK: per goal conceded', match_minutes: 'Match length if no full time (min)' };
+    gk_clean_block: 'GK: clean block', gk_block_minutes: 'GK: block length (min)', gk_conceded: 'GK: per goal conceded', match_minutes: 'Match length if no full time (min)',
+    def_block: 'DEF: clean block', def_conceded: 'DEF: per goal conceded' };
   api('GET', '/api/settings/points').then(({ rules, defaults }) => {
     $('#prfields').innerHTML = Object.keys(defaults).map((k) => `<label class="f"><span>${LABELS[k] || k}</span>
-      <input type="number" step="${/minutes/.test(k) ? 1 : 0.05}" name="${k}" value="${rules[k]}"></label>`).join('');
+      <input type="number" step="${/minutes/.test(k) ? 1 : 'any'}" name="${k}" value="${rules[k]}"></label>`).join('');
     $('#prreset').onclick = () => { for (const k of Object.keys(defaults)) $('#prf')[k].value = defaults[k]; };
   }).catch(fail);
   $('#prf').onsubmit = async (e) => {
     e.preventDefault();
     try { await api('PUT', '/api/settings/points', Object.fromEntries(new FormData(e.target))); toast('Point rules saved'); } catch (err) { fail(err); }
   };
+  abilitySettings($('#ablpanel'));
   $('#ccf').onsubmit = async (e) => {
     e.preventDefault();
     try { const r = await api('PUT', '/api/settings/app', { country_code: e.target.cc.value }); S.cc = r.country_code; toast('Saved'); } catch (err) { fail(err); }
@@ -2748,6 +2864,63 @@ function adminSettings(el) {
     if (!navigator.clipboard) return showLink();
     navigator.clipboard.writeText(location.origin).then(() => toast('Copied'), showLink);
   };
+}
+
+// v33 Admin → Settings → Ability: auto ON/OFF, weights + K, dry run of the last 6 games, recompute the season
+function abilitySettings(box) {
+  const sg = (x, d = 2) => {
+    if (x == null) return '<span class="dim">–</span>';
+    const v = Math.round(x * 10 ** d) / 10 ** d;
+    return `<span class="${v > 0 ? 'g' : v < 0 ? 'r' : 'dim'}">${v > 0 ? '+' : ''}${(v || 0).toFixed(d)}</span>`;
+  };
+  const W_LABELS = { pick: 'Picks weight', result: 'Result weight', stat: 'Stats weight', k: 'K (max move per game)' };
+  const draw = ({ auto, weights, defaults }) => {
+    $('.panel-b', box).innerHTML = `
+      <p class="muted" style="margin-top:0">When ON, ability moves by itself after every game (when the 72 h pick window closes): picks of the best attacker / defender / keeper, the result against what the teams' strength expected, and stats for the position played. At most ±K per game, only after 3 games, never for 🔒 locked players.</p>
+      <div class="abl-switch" role="group" aria-label="Auto ability">
+        <button type="button" class="btn ${auto ? 'primary' : 'ghost'}" data-auto="1">ON</button>
+        <button type="button" class="btn ${auto ? 'ghost' : 'primary'}" data-auto="0">OFF</button>
+        <span class="${auto ? 'g' : 'dim'}">${auto ? '● Ability moves by itself' : '○ Off: nothing changes'}</span>
+      </div>
+      <form id="ablw"><div class="form-grid">${Object.keys(defaults).map((k) => `<label class="f"><span>${W_LABELS[k]}</span>
+        <input type="number" step="any" min="0" max="1" name="${k}" value="${weights[k]}"></label>`).join('')}</div>
+        <div class="btn-row"><button class="btn primary">Save weights</button><button type="button" class="btn ghost" id="ablreset">Reset to defaults</button></div></form>
+      <div class="btn-row abl-actions"><button type="button" class="btn" id="abldry">Dry run (last 6 games)</button><button type="button" class="btn danger" id="ablrec">Recompute season</button></div>
+      <div id="ablout"></div>`;
+    $$('[data-auto]', box).forEach((b) => (b.onclick = async () => {
+      const on = b.dataset.auto === '1';
+      if (on === auto) return;
+      if (on && !confirm('Turn auto ability ON? From the next finished game on, ability moves by itself. Past games are not replayed (use Recompute season for that).')) return;
+      try { draw(await api('PUT', '/api/settings/ability', { auto: on })); toast(on ? 'Auto ability ON' : 'Auto ability OFF'); } catch (err) { fail(err); }
+    }));
+    $('#ablreset', box).onclick = () => { for (const k of Object.keys(defaults)) $('#ablw', box)[k].value = defaults[k]; };
+    $('#ablw', box).onsubmit = async (e) => {
+      e.preventDefault();
+      try { draw(await api('PUT', '/api/settings/ability', { weights: Object.fromEntries(new FormData(e.target)) })); toast('Weights saved'); } catch (err) { fail(err); }
+    };
+    $('#ablrec', box).onclick = async () => {
+      if (!confirm(auto ? 'Recompute the season? Every automatic ability move is undone and all finished games are replayed in order with the current weights.'
+        : 'Auto ability is OFF: this undoes every automatic ability move (back to the numbers before). Continue?')) return;
+      try { const r = await api('POST', '/api/admin/ability/recompute'); toast(r.auto ? `Recomputed: ${r.moves} moves` : 'All automatic moves undone'); await loadPlayers(); } catch (err) { fail(err); }
+    };
+    $('#abldry', box).onclick = async () => {
+      const out = $('#ablout', box);
+      out.innerHTML = '<p class="dim">Working…</p>';
+      try {
+        const d = await api('GET', '/api/admin/ability/dryrun');
+        out.innerHTML = `<div class="c" style="margin-top:10px">DRY RUN · nothing is saved</div>
+          <p class="dim abl-src">${d.matches.map((m) => `${fmtShort(m.starts_at)}: ${m.picks === 'picks' ? `picks (${m.voters})` : m.picks === 'stand-in' ? 'MOTM + ratings' : 'no picks'}`).join(' · ')}</p>
+          <div class="table-wrap"><table class="fm abl-dry"><thead><tr><th>Player</th><th class="num">Now</th><th class="num">Would</th><th class="num">Δ</th>
+            <th class="num" title="Picks term (average)">P</th><th class="num" title="Result term (average)">R</th><th class="num" title="Stats term (average)">S</th></tr></thead><tbody>
+          ${d.players.map((p) => `<tr><td class="name"><a class="plink" href="#/player/${p.player_id}">${esc(shortName(p.name))}</a></td>
+            <td class="num ${ablCls(p.now)}">${fmtAbl(p.now)}</td><td class="num"><b class="${ablCls(p.would_be)}">${fmtAbl(p.would_be)}</b></td><td class="num">${sg(p.would_be - p.now)}</td>
+            <td class="num">${sg(p.pick, 1)}</td><td class="num">${sg(p.result, 1)}</td><td class="num">${sg(p.stat, 1)}</td></tr>`).join('')}
+          </tbody></table></div>
+          <p class="dim abl-src">P / R / S = average picks, result and stats terms (−1 … +1) over the games played. Would = ability after these ${d.matches.length} games if auto had been ON (locks ignored). Without real picks, MOTM votes and team-mate ratings stand in.</p>`;
+      } catch (err) { out.innerHTML = ''; fail(err); }
+    };
+  };
+  api('GET', '/api/settings/ability').then(draw).catch(fail);
 }
 
 // ---------- boot ----------

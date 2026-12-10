@@ -42,7 +42,7 @@ Login matches the **last 8 digits** of the phone, so `+381 64…`, `064…`, `00
 6. **Full time:** sets `status='played'`, `ended_at`. Anyone may press it 30+ min after kick-off, admins any time. If it's pressed late, you pick when it really ended; goals that were tapped in after that moment can be **moved to the final whistle** (`move_late_goals`). Admins can change full time later, **reopen** a finished match (`POST /reopen`: back to upcoming, goals kept) to fix it on the live page and press Full time again, and add/edit goals of a played match with the right minute. Milestone news of that match is recomputed after every such edit.
 7. **After the game:**
    - **MOTM vote** for 24 h (`motm_votes`): everyone who played (line-up ∪ IN) or watched votes, not for themselves. Winner is posted to the news automatically.
-   - **Team-mate ratings** for 72 h (`ratings`, trimmed mean) → "Rtg" column, form for auto-balance, ability suggestions for admins.
+   - **Picks** for 72 h (matches ended from 2026-12-10; table `picks`): everyone who played or watched picks best attacker, best defender, best keeper (one tap each, not yourself); results public as top 3 per kind after close. Older matches keep the old **team-mate ratings** (`ratings`, trimmed mean) → "Rtg" column, form for auto-balance, ability suggestions for admins.
    - **Points and table (P305):** computed on the fly from played matches (see §7).
    - **News (P101):** automatic posts for MOTM, milestones (10/25/50… goals, hat-tricks, clean sheets, win streaks, top rated), ability changes, photo, video, polls; plus admin announcements. Unread count in the header `[NEWS n]`.
    - **Photo** of the team per match (stored in `DATA_DIR/photos`) and **YouTube video link** (the owner films with two phones and makes the video with AutoCam, a separate project in `../fudbal-autocam`).
@@ -64,7 +64,7 @@ Hash routes handled by `route()` in `app.js`:
 | `#/fixtures` | P304 Results | `viewFixtures` |
 | `#/stats` | P305 Table | `viewStats` |
 | `#/player/:id` | P306 Profile | `viewProfile` |
-| `#/rate/:id` | P312 Rate team-mates | `viewRate` |
+| `#/rate/:id` | P312 Picks (old matches: rate team-mates) | `viewRate` → `viewPicks` |
 | `#/news` | P101 News | `viewNews` |
 | `#/poll` | P320 Poll | `viewPoll` |
 | `#/updates` | P190 What's new | `viewUpdates` |
@@ -88,6 +88,8 @@ The page number in the header comes from a chain of `location.hash.startsWith(..
 | `predictions` | Score guesses | PK (match, player); `a`, `b`, `flipped` |
 | `ratings` | Team-mate ratings | PK (match, rater, player); `score` |
 | `late_drops` | Late drop-outs | PK (match, player) |
+| `picks` | Best attacker / defender / keeper picks | PK (match, voter, kind); `player_id` |
+| `ability_log` | Ability engine history | `player_id`, `match_id` (NULL = manual), `delta` (raw move), `before`/`after` (as applied, clamped), `pick_term`, `result_term`, `stat_term` |
 | `news` | News feed | `kind` (post, ability, motm, milestone, photo, video, poll), `title`, `body`, `player_id`, `match_id`, `pinned`, `ukey` (unique key so automatic posts happen once) |
 | `polls`, `poll_options`, `poll_votes` | Polls (P320) | `closes_at` local time, `status` open/closed, `winner_id`; options with `name/place/link/note/added_by`; one vote per (poll, player) |
 
@@ -95,11 +97,12 @@ Times: `matches.starts_at` and `polls.closes_at` are local `YYYY-MM-DDTHH:MM` (s
 
 ## 7. Rules and calculations
 
-- **Points per played match** (`matchPoints`, defaults in `POINT_DEFAULTS`, editable in Admin → Settings): win 2, draw 1, loss 0, goal +0.5, assist +0.25, own goal −0.25, MOTM +1. **Keeper (slot 0):** +0.25 per clean 5-minute block, −0.25 per goal conceded, floored at 0, and only when ▶ Kick off was used and every goal against was recorded live.
+- **Points per played match** (`matchPoints`, defaults in `POINT_DEFAULTS`, editable in Admin → Settings): win 2, draw 1, loss 0, goal +0.5, assist +0.25, own goal −0.25, MOTM +1. **Keeper (slot 0):** +0.25 per clean 5-minute block, −0.25 per goal conceded, floored at 0, and only when ▶ Kick off was used and every goal against was recorded live. **Defenders** (position DEF that night, not in goal): the same at half rate (`def_block` +0.125, `def_conceded` −0.125 → `def_pts`).
 - **Table** (`GET /api/stats`): apps, W/D/L, GF/GA, goals, assists, MOTM, points, PPG, rating average, sign-ups. Line-up only (players who were IN but not in a team don't get points). Guests and spectators excluded.
 - **MOTM:** 24 h window after full time (`VOTE_HOURS`); ties = shared winners.
-- **Ratings:** 72 h window (`RATE_HOURS`), trimmed mean; feeds form (last 5 rated games, needs 2+) and admin ability suggestions.
-- **Auto-balance** (frontend): strength = 60% ability + 40% form; tries every split up to 20 players; best two GKs on opposite teams, GK always in goal; bench grows as needed.
+- **Ability engine** (`// ---------- ability engine ----------` in server.js, rules in `ABILITY_SPEC.md`): per played match and player, delta = K × (0.5 pick + 0.3 result + 0.2 stat), each term −1..+1, max ±0.25, only after 3 games; applied when the pick window closes (`abilityTick` every 5 min), re-applied after edits; OFF by default (`settings.ability_auto`); admin dry run / lock / recompute in Admin → Settings. `players.rating` is a real number shown with 1 decimal. The number is always `players.ability_base` (admin's starting value, set on manual edits) + the logged match deltas after `ability_base_key` in match order, clamped 0–10 as it goes (`rebuildAbility`); undo/redo/recompute rebuild from that, so nothing drifts at the clamp. Picks count only for players currently in that match's line-up (`validPicks`).
+- **Ratings (old matches only):** 72 h window (`RATE_HOURS`), trimmed mean; feeds form (last 5 rated games, needs 2+) and admin ability suggestions.
+- **Auto-balance** (frontend): strength = ability (`FORM_WEIGHT` is 0 since v33: form lives inside the ability engine); tries every split up to 20 players; best two GKs on opposite teams, GK always in goal; bench grows as needed.
 - **Milestones / badges** (`announceMilestones`, `BADGES`): posted once per `ukey`, only for matches ended in the last 7 days.
 
 ## 8. How `server.js` is organised
