@@ -280,7 +280,7 @@ const readBody = (req, max = 1e6) => new Promise((resolve, reject) => {
   });
   req.on('error', reject);
 });
-const parseCookies = (h = '') => Object.fromEntries(h.split(';').map((c) => c.trim().split('=')).filter((p) => p[0]).map(([k, ...v]) => [k, decodeURIComponent(v.join('='))]));
+const parseCookies = (h = '') => Object.fromEntries(h.split(';').map((c) => c.trim().split('=')).filter((p) => p[0]).map(([k, ...v]) => { try { return [k, decodeURIComponent(v.join('='))]; } catch { return [k, '']; } }));
 
 const currentUser = (req) => currentUserByToken(parseCookies(req.headers.cookie).fm_session);
 const currentUserByToken = (token) => {
@@ -313,12 +313,15 @@ const serveStatic = (req, res, urlPath) => {
   });
 };
 
-// Simple login rate limit per IP
+// Simple login rate limit: failed attempts per IP and per phone number (10 per 10 minutes each)
 const attempts = new Map();
-const limited = (ip) => {
-  const now = Date.now(); const a = (attempts.get(ip) || []).filter((t) => now - t < 10 * 60e3);
-  attempts.set(ip, a); return a.length >= 10;
+const limited = (key) => {
+  const now = Date.now(); const a = (attempts.get(key) || []).filter((t) => now - t < 10 * 60e3);
+  if (a.length) attempts.set(key, a); else attempts.delete(key);
+  return a.length >= 10;
 };
+const failed = (...keys) => keys.filter(Boolean).forEach((k) => attempts.set(k, [...(attempts.get(k) || []), Date.now()]));
+setInterval(() => { for (const k of [...attempts.keys()]) limited(k); }, 10 * 60e3).unref();
 
 // ---------- domain ----------
 const pubPlayer = (p, admin) => ({
@@ -332,8 +335,8 @@ const meJson = (u) => ({ ...pubPlayer(u, true), admin_account: !!u.admin_account
 const VOTE_HOURS = 24;
 const voteClosesAt = (m) => {
   if (m.status !== 'played') return null;
-  const base = m.ended_at ? new Date(m.ended_at) : new Date(m.starts_at + ':00Z');
-  return new Date(base.getTime() + VOTE_HOURS * 3600e3).toISOString();
+  const base = m.ended_at ? Date.parse(m.ended_at) : Date.parse(m.starts_at); // starts_at is local time
+  return new Date(base + VOTE_HOURS * 3600e3).toISOString();
 };
 // who played: everyone in the line-up PLUS everyone who was IN (waiting list too: we all rotate), even if missing from the line-up
 const playedIds = (matchId) => new Set(db.prepare(`SELECT player_id FROM lineups WHERE match_id=?
@@ -422,9 +425,9 @@ const matchDetail = (id, user) => {
   const showLineup = m.lineup_published || user.is_admin;
   const lineup = showLineup ? db.prepare('SELECT player_id, team, slot FROM lineups WHERE match_id=?').all(id) : [];
   const mine = att.find((a) => a.player_id === user.id);
-  const goals = db.prepare('SELECT id, team, scorer_id, assist_id, own_goal, created_by, created_at FROM goals WHERE match_id=? ORDER BY id').all(id)
-    .map((g) => ({ ...g, own_goal: !!g.own_goal }));
-  return { ...m, lineup_published: !!m.lineup_published, capacity: cap, attendance, lineup, goals, played_ids: [...playedIds(id)],
+  const goals = db.prepare('SELECT id, team, scorer_id, assist_id, own_goal, created_by, created_at FROM goals WHERE match_id=? ORDER BY created_at, id').all(id)
+    .map((g) => ({ ...g, own_goal: !!g.own_goal, minute: goalMinute(m, g.created_at) }));
+  return { ...m, lineup_published: !!m.lineup_published, capacity: cap, attendance, lineup, goals, played_ids: [...playedIds(id)], can_edit_goals: canEditGoals(m, user),
     motm: motmInfo(m, user), points: matchPoints(m), predictions: predInfo(m, user), ratings: ratingInfo(m, user), live_open: liveOpen(m), live_opens_at: new Date(Date.parse(m.starts_at) - LIVE_OPENS_MIN * 60e3).toISOString(), my_status: mine ? mine.status : null,
     ...(user.is_admin ? { late_drops: db.prepare('SELECT player_id, at FROM late_drops WHERE match_id=? ORDER BY at').all(id) } : {}) };
 };
@@ -437,20 +440,22 @@ const POSITIONS = ['GK', 'DEF', 'MID', 'FWD'];
 
 // ---------- routes: auth ----------
 route('POST', '/api/login', async (req, res, { body }) => {
-  const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress;
-  if (limited(ip)) throw new HttpError(429, 'Too many attempts. Try again in 10 minutes.');
+  // the proxy (Railway) appends the real client address as the LAST hop; earlier hops can be faked by the client
+  const ip = 'ip:' + (req.headers['x-forwarded-for']?.split(',').pop().trim() || req.socket.remoteAddress);
   const key = phoneKey(body.phone);
+  const pk = key.length >= 8 ? 'ph:' + key : null;
+  if (limited(ip) || (pk && limited(pk))) throw new HttpError(429, 'Too many attempts. Try again in 10 minutes.');
   const pwOk = checkPw(String(body.password || '').trim(), getSetting('group_password'));
-  const player = key.length >= 8 ? db.prepare('SELECT * FROM players WHERE active=1 AND is_guest=0').all().find((p) => phoneKey(p.phone) === key) : null;
+  const player = pk ? db.prepare('SELECT * FROM players WHERE active=1 AND is_guest=0').all().find((p) => phoneKey(p.phone) === key) : null;
   if (!pwOk || !player) {
-    attempts.get(ip).push(Date.now());
+    failed(ip, pk);
     throw new HttpError(401, !pwOk ? 'Wrong group password.' : 'This number is not on the squad list. Ask an admin to add you.');
   }
   const pin = String(body.pin || '').trim();
   let elevated = 0;
   if (pin) {
     if (!player.is_admin || !player.pin_hash || !checkPw(pin, player.pin_hash)) {
-      attempts.get(ip).push(Date.now());
+      failed(ip, pk);
       throw new HttpError(401, 'Wrong admin PIN.');
     }
     elevated = 1;
@@ -571,10 +576,15 @@ route('GET', '/api/matches', (req, res, { user }) => {
   const rows = db.prepare(`SELECT m.*,
       (SELECT COUNT(*) FROM attendance a JOIN players p ON p.id=a.player_id WHERE a.match_id=m.id AND a.status='in' AND p.active=1) AS in_count
     FROM matches m ORDER BY m.starts_at DESC LIMIT 100`).all();
-  const now = new Date().toISOString().slice(0, 16);
+  const d = new Date(), pad = (x) => String(x).padStart(2, '0');
+  const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; // local date, like starts_at
   const upcoming = rows.filter((m) => m.status === 'upcoming').sort((a, b) => a.starts_at.localeCompare(b.starts_at));
-  const next = upcoming.find((m) => m.starts_at >= now.slice(0, 10)) || upcoming[upcoming.length - 1] || null;
-  send(res, 200, { matches: rows.map((m) => ({ ...m, lineup_published: !!m.lineup_published })), next_id: next ? next.id : null });
+  const next = upcoming.find((m) => m.starts_at >= today) || upcoming[upcoming.length - 1] || null;
+  // the last result stays on the home page while ratings are open (RATE_HOURS after full time)
+  const last = rows.filter((m) => m.status === 'played' && m.ended_at && Date.now() - Date.parse(m.ended_at) < RATE_HOURS * 3600e3)
+    .sort((a, b) => Date.parse(b.ended_at) - Date.parse(a.ended_at))[0];
+  // in_count = players with a place (capacity 2 × team size); the rest are on the waiting list
+  send(res, 200, { matches: rows.map((m) => ({ ...m, in_count: Math.min(m.in_count, m.team_size * 2), waiting_count: Math.max(0, m.in_count - m.team_size * 2), lineup_published: !!m.lineup_published })), next_id: next ? next.id : null, last_id: last ? last.id : null });
 });
 
 route('GET', '/api/matches/:id', (req, res, { user, params }) => send(res, 200, { match: matchDetail(Number(params.id), user) }));
@@ -617,7 +627,10 @@ route('PUT', '/api/matches/:id', (req, res, { user, body, params }) => {
 
 route('DELETE', '/api/matches/:id', (req, res, { user, params }) => {
   requireAdmin(user);
-  db.prepare('DELETE FROM matches WHERE id=?').run(params.id);
+  const photo = db.prepare('SELECT photo FROM matches WHERE id=?').get(Number(params.id))?.photo;
+  db.prepare('DELETE FROM matches WHERE id=?').run(Number(params.id));
+  if (photo) fs.rm(path.join(PHOTO_DIR, photo), () => {});
+  db.prepare('DELETE FROM news WHERE ukey IN (?,?)').run(`photo:${Number(params.id)}`, `video:${Number(params.id)}`);
   send(res, 200, { ok: true });
 });
 
@@ -631,6 +644,7 @@ route('POST', '/api/matches/:id/attendance', (req, res, { user, body, params }) 
   if (spec && ['in', 'out'].includes(body.status)) bad("Spectators don't sign up to play — ask an admin to make you a player");
   if (body.status === 'watch' && db.prepare('SELECT is_guest FROM players WHERE id=?').get(pid)?.is_guest) bad("Guests can't sign up to watch");
   const status = body.status;
+  if (!(status === null || ['none', 'in', 'out', 'watch'].includes(status))) bad('Status must be in or out');
   // Dropping out less than 24h before kick-off is remembered (for the "Late dropper" badge). Re-joining clears it.
   const prev = db.prepare('SELECT status FROM attendance WHERE match_id=? AND player_id=?').get(m.id, pid);
   const untilKo = Date.parse(m.starts_at) - Date.now();
@@ -659,12 +673,18 @@ route('PUT', '/api/matches/:id/lineup', (req, res, { user, body, params }) => {
   if (!m) throw new HttpError(404, 'Match not found');
   const entries = Array.isArray(body.lineup) ? body.lineup : bad('lineup must be a list');
   const seen = new Set(); const slots = new Set();
+  // who may be placed: anyone IN for this match (guests too), or any active squad player (admins fix line-ups afterwards)
+  const allowed = new Set(db.prepare(`SELECT p.id FROM players p LEFT JOIN attendance a ON a.player_id=p.id AND a.match_id=?
+    WHERE a.status='in' OR (p.active=1 AND p.is_guest=0 AND p.is_spectator=0)`).all(m.id).map((r) => r.id));
   for (const e of entries) {
+    if (!e || typeof e !== 'object') bad('Bad line-up');
     if (!['A', 'B'].includes(e.team)) bad('Bad team');
     const slot = int(e.slot, 'slot', 0, 199);
-    if (seen.has(e.player_id)) bad('Player listed twice');
+    const pid = Number(e.player_id);
+    if (!Number.isInteger(pid) || !allowed.has(pid)) bad('Unknown player in the line-up');
+    if (seen.has(pid)) bad('Player listed twice');
     if (slots.has(e.team + slot)) bad('Two players in one slot');
-    seen.add(e.player_id); slots.add(e.team + slot);
+    seen.add(pid); slots.add(e.team + slot);
   }
   // players who saw their team and then got moved: flip their guess so "my team wins 4-2" still means that
   const before = m.lineup_published && !predLocked(m)
@@ -731,16 +751,50 @@ const liveMatch = (id, user) => {
   }
   return m;
 };
+// Goals: anyone while the match is live (upcoming + live open); once it's played only admins (PIN) may change them.
+const canEditGoals = (m, user) => (m.status === 'played' ? !!user.is_admin : m.status === 'upcoming' && liveOpen(m));
+const goalMatch = (id, user) => {
+  const m = liveMatch(id, user);
+  if (m.status === 'played' && !user.is_admin) throw new HttpError(403, 'Only an admin can change the goals of a finished match');
+  return m;
+};
+// ONE minute rule (same as the frontend's matchMinute): 0:00–0:59 after kick-off is minute 1.
+// The match length is the minute of the final whistle, so no goal can show a minute beyond it.
+const matchMinute = (ms) => Math.max(1, Math.floor(ms / 60e3) + 1);
+// match length = minutes rounded up (63:00 -> 63); same as the frontend's matchLength
+const maxMinute = (m) => (m.ended_at && m.kicked_off_at ? Math.max(1, Math.ceil((Date.parse(m.ended_at) - Date.parse(m.kicked_off_at)) / 60e3)) : null);
+const goalMinute = (m, at) => (m.kicked_off_at ? Math.min(maxMinute(m) || 200, 200, matchMinute(Date.parse(at) - Date.parse(m.kicked_off_at))) : null);
+const minuteTime = (m, v) => {
+  const minute = int(v, 'Minute', 1, 200);
+  if (!m.kicked_off_at) bad(m.status === 'played' ? 'Set the kick-off time first' : 'Press Kick off first');
+  const max = maxMinute(m);
+  if (max && minute > max) bad(`Max ${max}' — the match ended then`);
+  const t = Date.parse(m.kicked_off_at) + (minute - 1) * 60e3 + 30e3; // middle of that minute
+  return m.ended_at ? Math.min(t, Date.parse(m.ended_at)) : t;         // last minute: not after the final whistle
+};
+// a goal time must be inside the match (after kick-off, not after full time, not in the future)
+const checkGoalTime = (m, t) => {
+  if (m.kicked_off_at && t < Date.parse(m.kicked_off_at)) bad('That is before kick-off');
+  if (m.ended_at && t > Date.parse(m.ended_at)) bad(`That is after full time (the match lasted ${maxMinute(m) ?? '?'} min)`);
+  if (t > Date.now() + 60e3) bad('That minute hasn\'t been played yet');
+};
+// two goals never share a timestamp, so the order (created_at, id) stays stable
+const freeGoalTime = (mid, t, exceptId = 0) => {
+  const taken = db.prepare('SELECT 1 FROM goals WHERE match_id=? AND created_at=? AND id<>?');
+  while (taken.get(mid, new Date(t).toISOString(), exceptId)) t++;
+  return new Date(t).toISOString();
+};
 
 // Self-heal: an upcoming match whose clock was started more than 30 min before its scheduled time was started by mistake.
+// Only reset when no goals were recorded; otherwise leave it alone (an admin can fix it) and just warn.
 {
   const early = db.prepare(`SELECT * FROM matches WHERE status='upcoming' AND (clock_started=1 OR kicked_off_at IS NOT NULL)`).all()
     .filter((m) => Date.parse(m.kicked_off_at || 0) < Date.parse(m.starts_at) - LIVE_OPENS_MIN * 60e3);
   for (const m of early) {
     const goals = db.prepare('SELECT COUNT(*) AS n FROM goals WHERE match_id=?').get(m.id).n;
-    db.prepare('DELETE FROM goals WHERE match_id=?').run(m.id);
+    if (goals) { console.log(`[warn] Match ${m.id} (${m.starts_at}) kicked off early (${m.kicked_off_at}) and has ${goals} goal(s) — left as it is`); continue; }
     db.prepare('UPDATE matches SET clock_started=0, kicked_off_at=NULL, score_a=NULL, score_b=NULL WHERE id=?').run(m.id);
-    console.log(`[fix] Match ${m.id} (${m.starts_at}) was started early by mistake — kick-off reset${goals ? `, ${goals} goal(s) removed` : ''}`);
+    console.log(`[fix] Match ${m.id} (${m.starts_at}) was started early by mistake — kick-off reset`);
   }
 }
 
@@ -755,51 +809,99 @@ route('POST', '/api/matches/:id/kickoff', (req, res, { user, body, params }) => 
   if (body.minutes_ago != null) t -= int(body.minutes_ago, 'Minutes', 0, 180) * 60e3;
   else if (body.at) { t = Date.parse(body.at); if (!Number.isFinite(t)) bad('Bad time'); }
   if (t > Date.now() + 60e3) bad('Kick-off can\'t be in the future');
+  const earliest = Date.parse(m.starts_at) - LIVE_OPENS_MIN * 60e3;
+  if (t < earliest) bad(`Kick-off can't be more than ${LIVE_OPENS_MIN} min before the scheduled start (earliest ${String(new Date(earliest).getHours()).padStart(2, '0')}:${String(new Date(earliest).getMinutes()).padStart(2, '0')})`);
   const first = db.prepare('SELECT MIN(created_at) AS t FROM goals WHERE match_id=?').get(m.id).t;
   if (first && t > Date.parse(first)) bad('Kick-off must be before the first goal — pick an earlier time');
   if (m.ended_at && t > Date.parse(m.ended_at)) bad('Kick-off must be before full time');
   db.prepare('UPDATE matches SET kicked_off_at=?, clock_started=1 WHERE id=?').run(new Date(t).toISOString(), m.id);
   if (m.score_a == null) db.prepare('UPDATE matches SET score_a=0, score_b=0 WHERE id=?').run(m.id);
+  if (m.status === 'played') refreshMilestones(m.id);
   send(res, 200, { match: matchDetail(m.id, user) });
 });
 
+const lineupTeams = (mid) => Object.fromEntries(db.prepare('SELECT player_id, team FROM lineups WHERE match_id=?').all(mid).map((l) => [l.player_id, l.team]));
+const optId = (v) => (v == null || v === '' ? null : Number(v));
+// body: { scorer_id, assist_id?, own_goal?, minute? | minutes_ago? } — without a time the goal is "now"
+// (on a finished match: just before full time)
 route('POST', '/api/matches/:id/goals', (req, res, { user, body, params }) => {
-  const m = liveMatch(Number(params.id), user);
-  const lineup = Object.fromEntries(db.prepare('SELECT player_id, team FROM lineups WHERE match_id=?').all(m.id).map((l) => [l.player_id, l.team]));
+  const m = goalMatch(Number(params.id), user);
+  const lineup = lineupTeams(m.id);
   const scorer = Number(body.scorer_id);
   const sTeam = lineup[scorer];
   if (!sTeam) bad('Scorer is not in the line-up');
   const own = !!body.own_goal;
   const team = own ? (sTeam === 'A' ? 'B' : 'A') : sTeam;
-  let assist = body.assist_id == null || body.assist_id === '' ? null : Number(body.assist_id);
+  let assist = optId(body.assist_id);
   if (own) assist = null;
   if (assist != null && (lineup[assist] !== sTeam || assist === scorer)) bad('Assist must be a team-mate');
-  const recent = db.prepare(`SELECT id FROM goals WHERE match_id=? AND scorer_id=? AND own_goal=? AND created_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-20 seconds')`).get(m.id, scorer, own ? 1 : 0);
-  if (recent) throw new HttpError(409, 'Someone just recorded that goal');
-  if (!m.kicked_off_at) db.prepare('UPDATE matches SET kicked_off_at=? WHERE id=?').run(new Date().toISOString(), m.id);
-  db.prepare('INSERT INTO goals(match_id, team, scorer_id, assist_id, own_goal, created_by) VALUES(?,?,?,?,?,?)')
-    .run(m.id, team, scorer, assist, own ? 1 : 0, user.id);
+  const timed = (body.minute != null && body.minute !== '') || (body.minutes_ago != null && body.minutes_ago !== '');
+  let t = Date.now();
+  if (body.minute != null && body.minute !== '') t = minuteTime(m, body.minute);
+  else if (body.minutes_ago != null && body.minutes_ago !== '') t -= int(body.minutes_ago, 'Minutes', 0, 180) * 60e3;
+  else if (m.status === 'played' && m.ended_at) t = Date.parse(m.ended_at) - 1000;
+  if (timed) checkGoalTime(m, t);
+  else {
+    // the same goal tapped twice (two phones, double tap): within 20 s of this goal's time
+    // (now while live; just before full time on a finished match)
+    const recent = db.prepare('SELECT id FROM goals WHERE match_id=? AND scorer_id=? AND own_goal=? AND created_at >= ? AND created_at <= ?')
+      .get(m.id, scorer, own ? 1 : 0, new Date(t - 20e3).toISOString(), new Date(t + 20e3).toISOString());
+    if (recent) throw new HttpError(409, 'Someone just recorded that goal');
+  }
+  if (!m.kicked_off_at) db.prepare('UPDATE matches SET kicked_off_at=? WHERE id=?').run(new Date(t).toISOString(), m.id);
+  db.prepare('INSERT INTO goals(match_id, team, scorer_id, assist_id, own_goal, created_by, created_at) VALUES(?,?,?,?,?,?,?)')
+    .run(m.id, team, scorer, assist, own ? 1 : 0, user.id, freeGoalTime(m.id, t));
   syncScore(m.id);
+  if (m.status === 'played') refreshMilestones(m.id);
   send(res, 201, { match: matchDetail(m.id, user) });
 });
 
+// body: any of { scorer_id, assist_id, own_goal, minute }; the credited team follows the scorer (flipped for an own goal)
 route('PUT', '/api/matches/:id/goals/:gid', (req, res, { user, body, params }) => {
-  const m = liveMatch(Number(params.id));
+  const m = goalMatch(Number(params.id), user);
   const g = db.prepare('SELECT * FROM goals WHERE id=? AND match_id=?').get(Number(params.gid), m.id);
   if (!g) throw new HttpError(404, 'Goal not found');
-  const assist = body.assist_id == null || body.assist_id === '' ? null : Number(body.assist_id);
-  if (assist != null) {
-    const t = db.prepare('SELECT team FROM lineups WHERE match_id=? AND player_id=?').get(m.id, assist)?.team;
-    if (g.own_goal || t !== g.team || assist === g.scorer_id) bad('Assist must be a team-mate');
+  const lineup = lineupTeams(m.id);
+  const scorer = body.scorer_id !== undefined ? Number(body.scorer_id) : g.scorer_id;
+  const own = body.own_goal !== undefined ? !!body.own_goal : !!g.own_goal;
+  const sTeam = scorer != null ? lineup[scorer] : null;
+  if (!sTeam && (body.scorer_id !== undefined || body.own_goal !== undefined)) bad('Scorer is not in the line-up');
+  const team = sTeam ? (own ? (sTeam === 'A' ? 'B' : 'A') : sTeam) : g.team;
+  let assist = body.assist_id !== undefined ? optId(body.assist_id) : g.assist_id;
+  if (own) assist = null;
+  if (assist != null && (!sTeam || lineup[assist] !== sTeam || assist === scorer)) {
+    if (body.assist_id !== undefined) bad('Assist must be a team-mate');
+    assist = null; // the old assist no longer fits the new scorer
   }
-  db.prepare('UPDATE goals SET assist_id=? WHERE id=?').run(assist, g.id);
+  let at = g.created_at;
+  if (body.minute != null && body.minute !== '') {
+    const t = minuteTime(m, body.minute);
+    checkGoalTime(m, t);
+    at = freeGoalTime(m.id, t, g.id);
+  }
+  db.prepare('UPDATE goals SET scorer_id=?, assist_id=?, own_goal=?, team=?, created_at=? WHERE id=?').run(scorer, assist, own ? 1 : 0, team, at, g.id);
+  syncScore(m.id);
+  if (m.status === 'played') refreshMilestones(m.id);
   send(res, 200, { match: matchDetail(m.id, user) });
 });
 
 route('DELETE', '/api/matches/:id/goals/:gid', (req, res, { user, params }) => {
-  const m = liveMatch(Number(params.id));
-  db.prepare('DELETE FROM goals WHERE id=? AND match_id=?').run(Number(params.gid), m.id);
+  const m = goalMatch(Number(params.id), user);
+  const r = db.prepare('DELETE FROM goals WHERE id=? AND match_id=?').run(Number(params.gid), m.id);
+  if (!r.changes) throw new HttpError(404, 'Goal not found');
   syncScore(m.id);
+  if (m.status === 'played') refreshMilestones(m.id);
+  send(res, 200, { match: matchDetail(m.id, user) });
+});
+
+// Admin: put a finished match back to live (e.g. to fix goals on the live page), then press Full time again.
+// Goals, kick-off, votes and ratings are kept.
+route('POST', '/api/matches/:id/reopen', (req, res, { user, params }) => {
+  requireAdmin(user);
+  const m = db.prepare('SELECT * FROM matches WHERE id=?').get(Number(params.id));
+  if (!m) throw new HttpError(404, 'Match not found');
+  if (m.status !== 'played') bad('Only a finished match can be reopened');
+  db.prepare(`UPDATE matches SET status='upcoming', ended_at=NULL WHERE id=?`).run(m.id);
   send(res, 200, { match: matchDetail(m.id, user) });
 });
 
@@ -834,13 +936,16 @@ route('POST', '/api/matches/:id/fulltime', (req, res, { user, body, params }) =>
     requireAdmin(user);
     moveGoals(late, t);
     db.prepare('UPDATE matches SET ended_at=? WHERE id=?').run(new Date(t).toISOString(), m.id);
+    refreshMilestones(m.id);
     return send(res, 200, { match: matchDetail(m.id, user) });
   }
   if (!user.is_admin && (!started || t - started < 30 * 60e3)) throw new HttpError(403, 'Only an admin can end the match this early');
   moveGoals(late, t);
-  syncScore(m.id);
+  // score from the goals only when the live page was used (otherwise keep a score an admin typed in)
+  if (m.clock_started || db.prepare('SELECT 1 FROM goals WHERE match_id=?').get(m.id)) syncScore(m.id);
   db.prepare(`UPDATE matches SET status='played', ended_at=? WHERE id=?`).run(new Date(t).toISOString(), m.id);
-  try { announceMilestones(); } catch (e) { console.error(e); }
+  refreshMilestones(m.id); // also clears stale posts when the match was reopened and changed
+  try { announceMotm(); } catch (e) { console.error(e); }
   send(res, 200, { match: matchDetail(m.id, user) });
 });
 
@@ -973,6 +1078,17 @@ route('GET', '/api/admin/ability-suggestions', (req, res, { user }) => {
 // Personal to-do list for the main page: things waiting for this player
 route('GET', '/api/todo', (req, res, { user }) => {
   const items = [];
+  // first: the next match and you haven't said IN / OUT / watching yet
+  if (!user.is_spectator && !user.is_guest) {
+    const d = new Date(), pad = (x) => String(x).padStart(2, '0');
+    const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const ups = db.prepare(`SELECT * FROM matches WHERE status='upcoming' ORDER BY starts_at`).all();
+    const nm = ups.find((m) => m.starts_at >= today) || ups[ups.length - 1];
+    if (nm && !db.prepare('SELECT 1 FROM attendance WHERE match_id=? AND player_id=?').get(nm.id, user.id)) {
+      const n = db.prepare(`SELECT COUNT(*) AS n FROM attendance a JOIN players p ON p.id=a.player_id WHERE a.match_id=? AND a.status='in' AND p.active=1`).get(nm.id).n;
+      items.push({ type: 'reply', match_id: nm.id, starts_at: nm.starts_at, count_in: n, capacity: nm.team_size * 2 });
+    }
+  }
   if (!user.email) items.push({ type: 'email' });
   const since = new Date(Date.now() - (RATE_HOURS + 24) * 3600e3).toISOString();
   for (const m of db.prepare(`SELECT * FROM matches WHERE status='played' AND COALESCE(ended_at, starts_at) >= ? ORDER BY starts_at DESC`).all(since)) {
@@ -1213,9 +1329,35 @@ const buildHistory = () => {
 const guestIds = () => new Set(db.prepare('SELECT id FROM players WHERE is_guest=1').all().map((r) => r.id));
 const pnameOf = (id) => db.prepare('SELECT name FROM players WHERE id=?').get(id)?.name || '?';
 const scoreLine = (m) => `${m.team_a_name} ${m.score_a}-${m.score_b} ${m.team_b_name}`;
-const postNews = (ukey, title, body, player_id, match_id, at) =>
+let msRefresh = null; // { mid, keys } while refreshMilestones() re-checks one edited match
+const postNews = (ukey, title, body, player_id, match_id, at) => {
+  if (msRefresh && match_id === msRefresh.mid) {
+    msRefresh.keys.add(ukey); // still valid: update the text in place (keeps its id, so it doesn't pop up as unread)
+    return db.prepare(`INSERT INTO news(kind, title, body, player_id, match_id, ukey, created_at) VALUES('milestone',?,?,?,?,?,?)
+      ON CONFLICT(ukey) WHERE ukey IS NOT NULL DO UPDATE SET title=excluded.title, body=excluded.body, player_id=excluded.player_id, match_id=excluded.match_id`)
+      .run(title, body, player_id, match_id, ukey, at);
+  }
   db.prepare(`INSERT OR IGNORE INTO news(kind, title, body, player_id, match_id, ukey, created_at) VALUES('milestone',?,?,?,?,?,?)`)
     .run(title, body, player_id, match_id, ukey, at);
+};
+// After goals / kick-off / full time of a played match change: recompute its automatic posts (hat-tricks, clean sheets,
+// called-it…). Posts that no longer hold are removed. Only for matches within the 7-day announcement window,
+// so old news is never lost. MOTM posts are left alone.
+const refreshMilestones = (mid) => {
+  try {
+    const m = db.prepare('SELECT * FROM matches WHERE id=?').get(mid);
+    const end = m && (m.ended_at ? Date.parse(m.ended_at) : Date.parse(m.starts_at));
+    if (m && m.status === 'played' && Date.now() - end < 7 * 864e5) {
+      msRefresh = { mid, keys: new Set() };
+      try { announceMilestones(); } finally {
+        const keys = msRefresh.keys; msRefresh = null;
+        for (const n of db.prepare(`SELECT id, ukey FROM news WHERE kind='milestone' AND match_id=?`).all(mid))
+          if (!keys.has(n.ukey)) db.prepare('DELETE FROM news WHERE id=?').run(n.id);
+      }
+    }
+    announceMilestones(); // posts that moved to another match
+  } catch (e) { console.error(e); }
+};
 
 // ---------- automatic milestone announcements ----------
 // Runs after full time and every few minutes; each milestone is posted once (unique ukey).
@@ -1360,7 +1502,6 @@ setInterval(() => { try { announceMotm(); announceMilestones(); } catch (e) { co
 // ---------- routes: news ----------
 const newsRow = (n) => ({ ...n, pinned: !!n.pinned });
 route('GET', '/api/news', (req, res, { query }) => {
-  announceMotm(); announceMilestones();
   const limit = Math.min(Number(query.get('limit')) || 50, 200);
   const rows = db.prepare('SELECT * FROM news ORDER BY pinned DESC, id DESC LIMIT ?').all(limit).map(newsRow);
   const latest = db.prepare('SELECT MAX(id) AS id FROM news').get().id || 0;
@@ -1470,10 +1611,13 @@ route('PUT', '/api/polls/:id', (req, res, { user, body, params }) => {
   requireAdmin(user);
   const p = getPoll(params.id);
   const title = body.title != null ? String(body.title).trim().slice(0, 60) || p.title : p.title;
-  const closes = body.closes_at != null ? pollTime(body.closes_at) : p.closes_at;
-  if (p.status === 'closed' && db.prepare(`SELECT 1 FROM polls WHERE status='open' AND id<>?`).get(p.id)) bad('Another poll is open');
-  db.prepare(`UPDATE polls SET title=?, closes_at=?, status='open', winner_id=NULL WHERE id=?`).run(title, closes, p.id);
-  db.prepare('DELETE FROM news WHERE ukey=?').run(`pollres:${p.id}`);
+  const reopen = body.closes_at != null; // only a new closing time reopens a closed poll
+  const closes = reopen ? pollTime(body.closes_at) : p.closes_at;
+  if (reopen && p.status === 'closed' && db.prepare(`SELECT 1 FROM polls WHERE status='open' AND id<>?`).get(p.id)) bad('Another poll is open');
+  if (reopen) {
+    db.prepare(`UPDATE polls SET title=?, closes_at=?, status='open', winner_id=NULL WHERE id=?`).run(title, closes, p.id);
+    db.prepare('DELETE FROM news WHERE ukey=?').run(`pollres:${p.id}`);
+  } else db.prepare('UPDATE polls SET title=? WHERE id=?').run(title, p.id);
   send(res, 200, { poll: pollDetail(getPoll(p.id), user) });
 });
 route('POST', '/api/polls/:id/close', (req, res, { user, params }) => {
@@ -1587,9 +1731,9 @@ route('GET', '/api/stats', (req, res) => {
   const sMap = Object.fromEntries(signups.map((s) => [s.player_id, s]));
   const total = db.prepare(`SELECT COUNT(*) AS n FROM matches WHERE status='played'`).get().n;
   const gMap = Object.fromEntries(db.prepare(`SELECT g.scorer_id AS id, COUNT(*) AS n FROM goals g JOIN matches m ON m.id=g.match_id
-    WHERE g.own_goal=0 AND m.status<>'cancelled' GROUP BY g.scorer_id`).all().map((r) => [r.id, r.n]));
+    WHERE g.own_goal=0 AND m.status='played' AND m.score_a IS NOT NULL AND m.score_b IS NOT NULL GROUP BY g.scorer_id`).all().map((r) => [r.id, r.n]));
   const aMap = Object.fromEntries(db.prepare(`SELECT g.assist_id AS id, COUNT(*) AS n FROM goals g JOIN matches m ON m.id=g.match_id
-    WHERE g.assist_id IS NOT NULL AND m.status<>'cancelled' GROUP BY g.assist_id`).all().map((r) => [r.id, r.n]));
+    WHERE g.assist_id IS NOT NULL AND m.status='played' AND m.score_a IS NOT NULL AND m.score_b IS NOT NULL GROUP BY g.assist_id`).all().map((r) => [r.id, r.n]));
   const mMap = {}, pMap = {};
   const rHist = ratingHistory();
   const R = pointRules();
@@ -1624,14 +1768,19 @@ route('PUT', '/api/settings/password', (req, res, { user, body }) => {
 
 // ---------- server ----------
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
-  if (!url.pathname.startsWith('/api/')) return serveStatic(req, res, decodeURIComponent(url.pathname));
+  let url, staticPath;
+  try {
+    url = new URL(req.url, 'http://x');
+    if (!url.pathname.startsWith('/api/')) staticPath = decodeURIComponent(url.pathname);
+  } catch { res.writeHead(400, { 'Content-Type': 'text/plain' }); return res.end('Bad URL'); }
+  if (staticPath != null) return serveStatic(req, res, staticPath);
   try {
     for (const r of routes) {
       if (r.method !== req.method) continue;
       const mt = url.pathname.match(r.re);
       if (!mt) continue;
-      const params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(mt[i + 1])]));
+      let params;
+      try { params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(mt[i + 1])])); } catch { bad('Bad URL'); }
       const user = currentUser(req);
       if (!r.public && !user) throw new HttpError(401, 'Please log in');
       const body = ['POST', 'PUT'].includes(req.method) ? await readBody(req, r.maxBody) : {};

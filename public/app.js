@@ -8,6 +8,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const app = $('#app');
 
 async function api(method, url, body) {
+  if (method !== 'GET') forgetNews();   // a change may add/remove news: don't reuse the cached list
   const r = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, credentials: 'same-origin' });
   let data = {}; try { data = await r.json(); } catch {}
   if (r.status === 401 && url !== '/api/login') { S.me = null; renderLogin(); throw new Error(data.error || 'Please log in'); }
@@ -20,6 +21,18 @@ function toast(msg, isErr) {
   clearTimeout(toastT); toastT = setTimeout(() => (t.hidden = true), 2600);
 }
 const fail = (e) => toast(e.message, true);
+// Submit handler with a busy guard: a double tap doesn't send twice; the submit button is disabled while saving.
+const busySubmit = (f, fn) => {
+  let busy = false;
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    busy = true;
+    const btns = $$('button:not([type=button])', f);
+    btns.forEach((b) => (b.disabled = true));
+    try { await fn(e); } finally { busy = false; btns.forEach((b) => (b.disabled = false)); }
+  };
+};
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -27,6 +40,11 @@ const dt = (s) => new Date(s);
 const fmtTime = (s) => { const d = dt(s); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 const fmtDate = (s) => { const d = dt(s); return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`; };
 const fmtShort = (s) => { const d = dt(s); return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`; };
+// ONE minute rule (same as the server): 0:00–0:59 after kick-off is minute 1. Used for the live clock,
+// goal minutes and the match length (= minute of the final whistle, so no goal shows a later minute).
+const matchMinute = (ms) => Math.max(1, Math.floor(ms / 60000) + 1);
+// match length in whole minutes, rounded up (63:00 -> 63', 63:01 -> 64'); a goal before the whistle never exceeds it
+const matchLength = (m) => (m.ended_at && m.kicked_off_at ? Math.max(1, Math.ceil((Date.parse(m.ended_at) - Date.parse(m.kicked_off_at)) / 60000)) : null);
 const ablCls = (n) => (n >= 8 ? 'g' : n >= 6 ? 'y' : n >= 4 ? 'c' : 'r');
 // ability 0-10: number + 10-step bar
 const stars = (n) => `<span class="abl"><b class="${ablCls(n)}">${n}</b><span class="stars">${'▮'.repeat(n)}<span class="off">${'▮'.repeat(10 - n)}</span></span></span>`;
@@ -39,7 +57,16 @@ const inGoal = (m, pid) => { const a = m.attendance.find((x) => x.player_id === 
 const effPos = (m, p) => (inGoal(m, p.id) ? 'GK' : p.position === 'GK' ? 'OUT' : p.position);
 const roleTag = (m, pid) => { const e = effPos(m, S.pmap[pid]); return e === 'GK' ? ' <span title="In goal this match">🧤</span>' : e === 'OUT' ? ' <span title="Keeper playing outfield this match">⚽</span>' : ''; };
 const initials = (name) => name.replace(/\(.*?\)/g, ' ').split(/\s+/).filter((w) => /^\p{L}/u.test(w)).map((w) => w[0]).join('').slice(0, 3).toUpperCase() || name.trim()[0].toUpperCase();
-const shortName = (name) => { const w = name.replace(/\(.*?\)/g, ' ').trim().split(/\s+/).filter(Boolean); return w.length > 1 ? w[w.length - 1] : (w[0] || name); };
+const nameWords = (name) => String(name || '').replace(/\(.*?\)/g, ' ').trim().split(/\s+/).filter(Boolean);
+const surnameOf = (name) => { const w = nameWords(name); return w.length > 1 ? w[w.length - 1] : (w[0] || name); };
+// surname only; "N. SURNAME" when another active player (S.players) has the same surname
+const shortName = (name) => {
+  const w = nameWords(name), sn = surnameOf(name);
+  if (w.length < 2) return sn;
+  const key = sn.toLowerCase();
+  const clash = (S.players || []).some((p) => p.name !== name && p.active !== 0 && !p.is_spectator && surnameOf(p.name).toLowerCase() === key);
+  return clash ? `${w[0][0]}. ${sn}` : sn;
+};
 
 const clockText = () => { const d = new Date(); const p = (n) => String(n).padStart(2, '0');
   return `${DAYS[d.getDay()]} ${p(d.getDate())} ${MONTHS[d.getMonth()]} ${p(d.getHours())}:${p(d.getMinutes())}/${p(d.getSeconds())}`; };
@@ -75,7 +102,7 @@ async function loadPlayers() {
   S.players = players; S.pmap = Object.fromEntries(players.map((p) => [p.id, p]));
 }
 async function loadMatches() {
-  const r = await api('GET', '/api/matches'); S.matches = r.matches; S.nextId = r.next_id;
+  const r = await api('GET', '/api/matches'); S.matches = r.matches; S.nextId = r.next_id; S.lastId = r.last_id || null;
 }
 
 // ---------- shell ----------
@@ -97,14 +124,23 @@ function shell(active) {
 }
 const NEWS_SEEN = 'fm_news_seen';
 const newsSeen = () => { try { return Number(localStorage.getItem(NEWS_SEEN)) || 0; } catch { return 0; } };
-async function loadNews() {
-  const r = await api('GET', '/api/news?limit=50');
-  S.news = r.news;
-  S.newsUnread = r.news.filter((n) => n.id > newsSeen()).length;
-  const nl = $('#newslink');
-  if (nl) nl.innerHTML = `[NEWS${S.newsUnread ? ` <span class="nb">${S.newsUnread}</span>` : ''}]`;
-  return r;
+// mount() and the page both ask for the news: share one request (in flight or < 2 s old).
+// Any change sent to the server (non-GET api call) clears the cache, so fresh posts always show.
+let newsReq = null, newsAt = 0;
+function loadNews(force) {
+  if (!force && newsReq && (newsAt === 0 || Date.now() - newsAt < 2000)) return newsReq;
+  newsAt = 0;
+  const p = newsReq = api('GET', '/api/news?limit=50').then((r) => {
+    if (newsReq === p) newsAt = Date.now();
+    S.news = r.news;
+    S.newsUnread = r.news.filter((n) => n.id > newsSeen()).length;
+    const nl = $('#newslink');
+    if (nl) nl.innerHTML = `[NEWS${S.newsUnread ? ` <span class="nb">${S.newsUnread}</span>` : ''}]`;
+    return r;
+  }, (e) => { if (newsReq === p) newsReq = null; throw e; });
+  return p;
 }
+const forgetNews = () => { newsReq = null; newsAt = 0; };
 function mount(active) {
   app.innerHTML = shell(active);
   loadNews().catch(() => {});
@@ -117,6 +153,8 @@ function mount(active) {
 // ---------- router ----------
 async function route() {
   if (!S.me) return renderLogin();
+  S.lastHash = location.hash;
+  const seq = S.routeSeq = (S.routeSeq || 0) + 1;
   const [, page = 'match', arg, arg2] = (location.hash || '#/match').split('/');
   try {
     if (page === 'match') await viewMatch(arg ? Number(arg) : null, arg2);
@@ -132,9 +170,26 @@ async function route() {
     else if (page === 'stats') await viewStats();
     else if (page === 'admin' && S.me.is_admin) await viewAdmin(arg || 'squad', arg2);
     else location.hash = '#/match';
-  } catch (e) { if (S.me) fail(e); }
+  } catch (e) {
+    if (!S.me) return;
+    fail(e);
+    if (seq !== S.routeSeq) return;   // the user already went to another page
+    // don't leave a blank screen once the toast fades: show what went wrong + a retry button
+    const v = $('#view') || mount(TABS.some((t) => t.id === page) ? page : 'match');
+    v.innerHTML = `<div class="panel"><div class="panel-h">Error</div><div class="empty-state"><div class="ico">PAGE NOT LOADED</div>
+      <p>Couldn't load this page.<br><span class="dim">${esc(e.message)}</span></p><button class="btn primary" id="retry">RETRY</button></div></div>`;
+    $('#retry', v).onclick = () => route();
+  }
 }
-window.addEventListener('hashchange', route);
+window.addEventListener('hashchange', () => {
+  // unsaved line-up: ask before leaving the tactics page (beforeunload only covers closing/reloading the tab)
+  const prev = S.lastHash || '';
+  if (S.tac?.dirty && prev.startsWith('#/tactics') && location.hash !== prev) {
+    if (!confirm('Leave without saving the line-up?')) { history.replaceState(null, '', prev); return; }
+    S.tac.dirty = false;
+  }
+  route();
+});
 
 // ---------- login ----------
 function renderLogin() {
@@ -145,12 +200,12 @@ function renderLogin() {
     <div class="brand"><p class="y">FRIDAY FOOTBALL SERVICE</p><p class="c">SIGN IN TO THE SQUAD</p></div>
     <div class="panel"><div class="panel-h">Login</div><div class="panel-b">
       <form id="lf">
-        <label class="f"><span>Your phone number (as in WhatsApp)</span><input type="tel" name="phone" autocomplete="tel" placeholder="+381 64 123 4567" required></label>
+        <label class="f"><span>Your phone number (as in WhatsApp)</span><input type="tel" name="phone" inputmode="tel" autocomplete="tel" autocapitalize="off" placeholder="+381 64 123 4567" required></label>
         <label class="f"><span>Group password</span><input type="password" name="password" autocomplete="current-password" required></label>
-        <label class="f" id="pinrow" ${S.wantPin ? '' : 'hidden'}><span class="m">Admin PIN</span><input type="password" name="pin" inputmode="numeric" autocomplete="off" placeholder="only for admins"></label>
+        <label class="f" id="pinrow" ${S.wantPin ? '' : 'hidden'}><span class="m">Admin PIN</span><input type="password" name="pin" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="only for admins"></label>
         <div class="err" id="lerr"></div>
-        <button class="btn primary" style="width:100%;min-height:48px;font-size:28px">Continue ›</button>
-        <p style="text-align:center;margin:14px 0 0"><button type="button" class="linkbtn m" id="pinlink" ${S.wantPin ? 'hidden' : ''}>[ADMIN? ENTER PIN]</button></p>
+        <button class="btn primary go">Continue ›</button>
+        <p class="pinp"><button type="button" class="linkbtn m" id="pinlink" ${S.wantPin ? 'hidden' : ''}>[ADMIN? ENTER PIN]</button></p>
       </form>
     </div></div>
   </div></div>`;
@@ -170,7 +225,8 @@ function renderLogin() {
 // ---------- match view ----------
 function fixtureHeader(m) {
   const d = dt(m.starts_at);
-  const ins = m.attendance.filter((a) => a.status === 'in').length;
+  const ins = m.attendance.filter((a) => a.status === 'in' && !a.reserve).length;   // the waiting list is counted separately
+  const waiting = m.attendance.filter((a) => a.reserve).length;
   const pct = Math.min(100, Math.round((ins / m.capacity) * 100));
   return `
   <div class="fixture">
@@ -180,35 +236,48 @@ function fixtureHeader(m) {
       <div class="where">${esc(m.location || 'Location TBA')}</div>
       <div class="where">${m.team_size} v ${m.team_size} · <span class="chip-team A"></span> ${esc(m.team_a_name)} vs <span class="chip-team B"></span> ${esc(m.team_b_name)}</div>
     </div>
-    <div class="counter"><div class="n">${ins}/${m.capacity}</div><div class="l">Players in</div></div>
+    <div class="counter"><div class="n">${ins}/${m.capacity}</div><div class="l">Players in${waiting ? `<br><span class="y">+ ${waiting} waiting</span>` : ''}</div></div>
   </div>
   <div class="meter"><i class="${ins >= m.capacity ? 'full' : ''}" style="width:${pct}%"></i></div>
   ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}`;
 }
 
-function squadRows(m) {
+// Who is where for a match: IN (not waiting), waiting list, watching, out, no reply.
+function squadLists(m) {
   const byPid = Object.fromEntries(m.attendance.map((a) => [a.player_id, a]));
-  const ins = m.attendance.filter((a) => a.status === 'in' && !a.reserve);
-  const res = m.attendance.filter((a) => a.reserve);
-  const outs = m.attendance.filter((a) => a.status === 'out');
-  const none = S.players.filter((p) => p.active && !p.is_guest && !p.is_spectator && !byPid[p.id]);
-  const watch = m.attendance.filter((a) => a.status === 'watch');
-  const admin = S.me.is_admin;
-  // admins also see spectators who haven't marked themselves, so they can add them after the game
-  const specsNone = admin ? S.players.filter((p) => p.active && p.is_spectator && !p.is_guest && !byPid[p.id]) : [];
+  return {
+    byPid,
+    ins: m.attendance.filter((a) => a.status === 'in' && !a.reserve),
+    res: m.attendance.filter((a) => a.reserve),
+    outs: m.attendance.filter((a) => a.status === 'out'),
+    watch: m.attendance.filter((a) => a.status === 'watch'),
+    none: S.players.filter((p) => p.active && !p.is_guest && !p.is_spectator && !byPid[p.id]),
+    // admins also see spectators who haven't marked themselves, so they can add them after the game
+    specsNone: S.me.is_admin ? S.players.filter((p) => p.active && p.is_spectator && !p.is_guest && !byPid[p.id]) : [],
+  };
+}
+// admin controls shared by the squad table (match page) and manage mode (home)
+function statusCtl(pid, st) {
+  const p = S.pmap[pid];
+  if (!S.me.is_admin || !p || (p.is_guest && !p.is_spectator)) return '';
+  const cur = st === 'res' ? 'in' : st;
+  const opts = p.is_spectator ? [['none', '–'], ['watch', 'Watch']] : [['none', '–'], ['in', 'In'], ['out', 'Out'], ['watch', 'Watch']];
+  return `<select class="admin-status" data-pid="${pid}">${opts.map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+}
+function paidCtl(a, st) {
+  if (!a || !(st === 'in' || st === 'res' || a.paid)) return '';
+  return S.me.is_admin ? `<button class="paytog ${a.paid ? 'on' : 'off'}" data-paid="${a.player_id}" data-v="${a.paid ? 0 : 1}">${a.paid ? 'PAID' : 'PAID?'}</button>`
+    : a.paid ? '<span class="g">PAID</span>' : '';
+}
+const guestX = (pid, a) => (S.me.is_admin || a?.invited_by === S.me.id ? ` <button class="x" data-rmguest="${pid}" title="Remove guest">✕</button>` : '');
+
+function squadRows(m) {
+  const { byPid, ins, res, outs, none, watch, specsNone } = squadLists(m);
   const row = (pid, st, i) => {
     const p = S.pmap[pid]; if (!p) return '';
     const icon = st === 'in' ? '<span class="st in">IN</span>' : st === 'watch' ? '<span class="st watch">👀</span>' : st === 'res' ? '<span class="st res">RES</span>' : st === 'out' ? '<span class="st out">OUT</span>' : '<span class="st none">???</span>';
-    const cur = st === 'res' ? 'in' : st;
-    const ctl = admin && p.is_spectator ? `<select class="admin-status" data-pid="${pid}">
-        <option value="none" ${cur === 'none' ? 'selected' : ''}>–</option><option value="watch" ${cur === 'watch' ? 'selected' : ''}>Watch</option></select>`
-      : admin && !p.is_guest ? `<select class="admin-status" data-pid="${pid}">
-        <option value="none" ${cur === 'none' ? 'selected' : ''}>–</option><option value="in" ${cur === 'in' ? 'selected' : ''}>In</option><option value="out" ${cur === 'out' ? 'selected' : ''}>Out</option><option value="watch" ${cur === 'watch' ? 'selected' : ''}>Watch</option></select>` : '';
     const a = byPid[pid];
-    const paid = st === 'in' || st === 'res' || (a && a.paid)
-      ? (admin ? `<button class="paytog ${a.paid ? 'on' : 'off'}" data-paid="${pid}" data-v="${a.paid ? 0 : 1}">${a.paid ? 'PAID' : 'PAID?'}</button>`
-        : a.paid ? '<span class="g">PAID</span>' : '') : '';
-    return `<tr class="${pid === S.me.id ? 'sel' : ''}"><td class="num dim">${i ?? ''}</td><td>${icon}</td><td class="name"><a class="plink" href="#/player/${pid}">${esc(p.name)}</a>${st === 'in' || st === 'res' ? roleTag(m, pid) : ''}${p.is_guest ? ` <span class="tag guest">GUEST</span>${a?.invited_by ? ` <span class="dim">+${esc(pname(a.invited_by))}</span>` : ''}${admin || a?.invited_by === S.me.id ? ` <button class="x" data-rmguest="${pid}" title="Remove guest">✕</button>` : ''}` : ''}</td><td class="hide-sm">${posBadge(p.position)}</td><td class="hide-sm">${stars(p.rating)}</td><td>${paid}</td><td class="num">${ctl}</td></tr>`;
+    return `<tr class="${pid === S.me.id ? 'sel' : ''}"><td class="num dim">${i ?? ''}</td><td>${icon}</td><td class="name"><a class="plink" href="#/player/${pid}">${esc(p.name)}</a>${st === 'in' || st === 'res' ? roleTag(m, pid) : ''}${p.is_guest ? ` <span class="tag guest">GUEST</span>${a?.invited_by ? ` <span class="dim">+${esc(pname(a.invited_by))}</span>` : ''}${guestX(pid, a)}` : ''}</td><td class="hide-sm">${posBadge(p.position)}</td><td class="hide-sm">${stars(p.rating)}</td><td>${paidCtl(a, st)}</td><td class="num">${statusCtl(pid, st)}</td></tr>`;
   };
   const div = (t, n) => `<tr class="divider"><td colspan="7">${t} (${n})</td></tr>`;
   return `
@@ -219,61 +288,308 @@ function squadRows(m) {
   ${none.length ? div('No reply', none.length) + none.map((p) => row(p.id, 'none')).join('') : ''}`;
 }
 
+// ---------- home page (P302 without an id) ----------
+const DAYS_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+// UI state of the home page, kept across re-renders (open groups, manage mode, admin strip)
+S.home = { manage: false, groups: {}, adm: (() => { try { return sessionStorage.getItem('fm_adm') === '1'; } catch { return false; } })() };
+
+// My status line + IN / OUT / WATCH buttons (+ keeper choice, clear reply). Used on home and on the match page.
+function choiceHtml(m) {
+  if (m.status !== 'upcoming') return '';
+  const L = squadLists(m), st = m.my_status, mine = L.byPid[S.me.id], cap = m.capacity;
+  let ms;
+  if (S.me.is_spectator) ms = `<span class="c">👀 You're a spectator${st === 'watch' ? ' · watching' : ''}</span><span class="sm">${st === 'watch'
+    ? 'After the game you can vote man of the match and rate the players.' : 'Coming to the game? Tap so you can vote MOTM and rate players afterwards.'}</span>`;
+  else if (!st) {
+    const free = cap - L.ins.length;
+    ms = `<span class="m flash">?</span> <span class="y">Are you playing ${DAYS_FULL[dt(m.starts_at).getDay()]}?</span><span class="sm">${free > 0
+      ? `${free} place${free > 1 ? 's' : ''} left. First come, first served.` : "Full: you'd go on the waiting list."}</span>`;
+  } else if (mine?.reserve) ms = `<span class="y">Waiting list · #${L.res.findIndex((a) => a.player_id === S.me.id) + 1}</span><span class="sm">You'll move up if someone drops out.</span>`;
+  else if (st === 'in') ms = `<span class="g">► You're in · #${L.ins.findIndex((a) => a.player_id === S.me.id) + 1} of ${cap}</span>`;
+  else if (st === 'watch') ms = '<span class="c">👀 Watching</span>';
+  else ms = '<span class="r">Not coming</span>';
+  const cls = (s) => (st === s ? 'chosen' : st ? 'idle' : '');
+  const btns = S.me.is_spectator
+    ? `<div class="choice3 one"><button class="btn watch ${st === 'watch' ? 'chosen' : ''}" data-st="watch">${st === 'watch' ? '✓ WATCHING' : '👀 I\'M COMING TO WATCH'}</button></div>`
+    : `<div class="choice3"><button class="btn in ${cls('in')}" data-st="in">IN</button><button class="btn out ${cls('out')}" data-st="out">OUT</button><button class="btn watch ${cls('watch')}" data-st="watch">👀 WATCH</button></div>`;
+  const gk = mine?.status === 'in' && !mine.reserve && S.me.position === 'GK' ? `<div class="mc-gk">
+    <button class="btn sm ${inGoal(m, S.me.id) ? 'primary' : 'ghost'}" data-myrole="gk">🧤 In goal</button>
+    <button class="btn sm ${inGoal(m, S.me.id) ? 'ghost' : 'primary'}" data-myrole="out">⚽ Outfield</button></div>` : '';
+  return `<div class="mystatus">${ms}</div>${btns}${gk}${st ? '<button class="clearreply" data-clear>clear my reply</button>' : ''}`;
+}
+
+// Handlers shared by home and the match page: sign-up, keeper role, admin status/paid, guests, share.
+function bindMatch(v, m, render) {
+  let busy = false;
+  const attend = async (body) => {
+    if (busy) return;
+    busy = true;
+    const btns = $$('[data-st],[data-clear]', v);
+    btns.forEach((b) => (b.disabled = true));
+    try { const r = await api('POST', `/api/matches/${m.id}/attendance`, body); render(r.match); }
+    catch (e) { fail(e); btns.forEach((b) => (b.disabled = false)); }
+    finally { busy = false; }
+  };
+  $$('[data-st]', v).forEach((b) => (b.onclick = () => {
+    const st = b.dataset.st;
+    if (st === m.my_status) {
+      const res = m.attendance.find((a) => a.player_id === S.me.id)?.reserve;
+      return toast(st === 'in' ? (res ? "You're already on the waiting list" : "You're already in") : st === 'out' ? "You're already out" : "You're already watching");
+    }
+    attend({ status: st });
+  }));
+  $$('[data-clear]', v).forEach((b) => (b.onclick = () => {
+    const h = (Date.parse(m.starts_at) - Date.now()) / 3.6e6;
+    const late = m.my_status === 'in' && h < 24 && h > -3;
+    if (!confirm(`Clear your reply for ${fmtShort(m.starts_at)}?${S.me.is_spectator ? '' : ` You'll be back on the no-reply list${late ? ' and it counts as a late drop' : ''}.`}`)) return;
+    attend({ status: 'none' });
+  }));
+  $$('[data-myrole]', v).forEach((b) => (b.onclick = async () => {
+    try { const r = await api('POST', `/api/matches/${m.id}/role`, { role: b.dataset.myrole }); render(r.match); toast(b.dataset.myrole === 'gk' ? 'In goal this week' : 'Outfield this week'); } catch (e) { fail(e); }
+  }));
+  $$('.admin-status', v).forEach((s) => (s.onchange = async () => {
+    try { const r = await api('POST', `/api/matches/${m.id}/attendance`, { status: s.value, player_id: Number(s.dataset.pid) }); render(r.match); toast('Updated'); } catch (e) { fail(e); }
+  }));
+  $$('[data-paid]', v).forEach((b) => (b.onclick = async () => {
+    try { const r = await api('POST', `/api/matches/${m.id}/paid`, { player_id: Number(b.dataset.paid), paid: b.dataset.v === '1' }); render(r.match); } catch (e) { fail(e); }
+  }));
+  $$('[data-rmguest]', v).forEach((b) => (b.onclick = async (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const g = S.pmap[b.dataset.rmguest];
+    if (!confirm(`Remove guest ${g?.name} from this match?`)) return;
+    try { const r = await api('DELETE', `/api/matches/${m.id}/guests/${b.dataset.rmguest}`); render(r.match); toast('Guest removed'); } catch (err) { fail(err); }
+  }));
+  $$('[data-act="guest"]', v).forEach((b) => (b.onclick = () => guestForm(m, async (fresh) => { await loadPlayers(); render(fresh); })));
+  $$('[data-act="share"]', v).forEach((b) => (b.onclick = () => shareMatch(m)));
+}
+
+// Admin strip: how many things want attention (unsent alerts + no-reply / not-rated lists)
+const alertCount = (x) => (!x ? 0 : matchAlerts(x).filter((a) => !wasSent(a.key)).length
+  + (x.status === 'upcoming' && noReply(x).length ? 1 : 0) + (x.status === 'played' && x.ratings?.open && x.ratings.not_rated?.length ? 1 : 0));
+function admStrip(m, lm) {
+  const n = alertCount(m) + alertCount(lm), open = S.home.adm;
+  return `<div class="adm ${open ? 'open' : ''}"><button class="adm-t">⚙ Admin<span class="spacer"></span>${n ? `<span class="nb">${n} alert${n > 1 ? 's' : ''}</span>` : ''}<span class="arr">${open ? '▾' : '▸'}</span></button>
+    <div class="adm-b">${m ? `<div class="adm-grid">
+      <a class="btn primary" href="#/tactics/${m.id}">${m.lineup_published ? 'View line-up ›' : 'Pick teams ›'}</a>
+      <button class="btn" data-act="share">Share to WhatsApp</button>
+      <a class="btn ghost" href="#/admin/matches/${m.id}">Edit match</a>
+      <button class="btn ghost" data-act="guest">+ Guest</button></div>` : ''}
+      ${m ? `<div class="adm-al" data-al="m">${alertsHtml(m)}</div>` : ''}${lm ? `<div class="adm-al" data-al="l">${alertsHtml(lm)}</div>` : ''}</div></div>`;
+}
+
+// Next-match card (the only yellow block on home). Compact while the game is live.
+function matchCardHtml(m, lm) {
+  const L = squadLists(m), d = dt(m.starts_at);
+  const day0 = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((day0(d) - day0(new Date())) / 864e5);
+  const when = `<div class="mc-when"><span class="d">${fmtShort(m.starts_at)}</span><span class="t">${fmtTime(m.starts_at)}</span></div>
+    <div class="mc-where">${esc(m.location || 'Location TBA')}</div>`;
+  if (m.clock_started) {
+    const lu = m.lineup.find((l) => l.player_id === S.me.id);
+    const me = lu ? `<span class="g">► You're playing · ${esc(lu.team === 'A' ? m.team_a_name : m.team_b_name)}</span>`
+      : m.my_status === 'in' ? '<span class="g">► You\'re in</span>' : m.my_status === 'watch' ? '<span class="c">👀 Watching</span>' : '';
+    return `<section class="mcard compact"><div class="mcard-h">${days === 0 ? (d.getHours() >= 17 ? 'Tonight' : 'Today') : 'Live'}<span class="spacer"></span><span class="sub">sign-up closed</span></div>
+      <div class="mcard-b">${when}${me ? `<div class="mystatus" style="text-align:left">${me}</div>` : ''}</div></section>`;
+  }
+  const sub = days < 0 ? fmtShort(m.starts_at) : days === 0 ? 'today' : days === 1 ? 'tomorrow' : `in ${days} days`;
+  const full = L.ins.length >= m.capacity;
+  const pct = Math.min(100, Math.round((L.ins.length / m.capacity) * 100));
+  const lo = Date.parse(m.live_opens_at);
+  const live = m.live_open ? `<a class="mc-live" href="#/live/${m.id}"><span class="flash">●</span> Live score is open ›</a>`
+    : lo > Date.now() && days === 0 ? `<div class="mc-live dim">● Live score opens ${fmtTime(m.live_opens_at)}</div>` : '';
+  return `<section class="mcard"><div class="mcard-h">Next match<span class="spacer"></span><span class="sub">${sub}</span></div>
+    <div class="mcard-b">${when}
+      <div class="mc-teams">${m.team_size} v ${m.team_size} · <span class="chip-team A"></span> ${esc(m.team_a_name)} vs <span class="chip-team B"></span> ${esc(m.team_b_name)}</div>
+      <div class="mc-counts">
+        <a class="in" data-open="in"><b>${L.ins.length}/${m.capacity}</b><span>in${full ? ' · full' : ''}</span></a>
+        <a class="wait" data-open="wait"><b>${L.res.length}</b><span>waiting</span></a>
+        <a class="nr" data-open="nr"><b>${L.none.length}</b><span>no reply</span></a>
+      </div>
+      <div class="meter"><i class="${full ? 'full' : ''}" style="width:${pct}%"></i></div>
+      ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}
+      ${live}
+      ${choiceHtml(m)}
+      ${S.me.is_admin ? admStrip(m, lm) : ''}
+    </div></section>`;
+}
+
+// LIVE NOW block on top of home while the game is running
+function liveTopHtml(m) {
+  const min = m.kicked_off_at ? matchMinute(Date.now() - Date.parse(m.kicked_off_at)) : null;
+  const g = [...m.goals].sort((x, y) => Date.parse(x.created_at) - Date.parse(y.created_at) || x.id - y.id).pop();
+  const last = g ? `Last: ${esc(pname(g.scorer_id))}${g.own_goal ? ' (OG)' : ''} ${goalTime(m, g).label}${g.assist_id ? ` (${esc(pname(g.assist_id))})` : ''}` : '';
+  return `<a class="livetop" href="#/live/${m.id}">
+    <div class="l1"><span><span class="flash">●</span> Live now</span><span>${min ? `${min}'` : ''}</span></div>
+    <div class="sb"><span class="t">${esc(m.team_a_name)}</span><span class="s">${m.score_a ?? 0}-${m.score_b ?? 0}</span><span class="t">${esc(m.team_b_name)}</span></div>
+    ${last ? `<div class="last">${last}</div>` : ''}
+    <div class="go">Open live score ›</div></a>`;
+}
+
+// Last result card (game ended < 72 h ago)
+function lastResultHtml(m) {
+  const { g } = goalTally(m);
+  const side = (team) => {
+    const ids = [...new Set(m.goals.filter((x) => x.team === team && !x.own_goal && x.scorer_id).map((x) => x.scorer_id))];
+    const multi = ids.filter((id) => g[id] > 1).sort((x, y) => g[y] - g[x]).map((id) => `${esc(pname(id))} ⚽${g[id]}`);
+    const single = ids.filter((id) => g[id] === 1).map((id) => esc(pname(id)));
+    const og = m.goals.filter((x) => x.team === team && x.own_goal).length;
+    return [...multi, single.join(' · '), og ? `<span class="dim">+${og} OG</span>` : ''].filter(Boolean).join('<br>');
+  };
+  const mo = m.motm;
+  let motm = '';
+  if (mo?.open && mo.can_vote && !mo.my_vote) motm = `<a class="lr-motm hot" href="#/match/${m.id}/motm"><span>★ Vote MOTM now ›</span><span class="spacer"></span><span>${mo.votes}/${mo.voters} voted</span></a>`;
+  else if (mo?.open) motm = `<a class="lr-motm" href="#/match/${m.id}/motm"><span>★ MOTM vote open</span><span class="spacer"></span><span class="dim">${mo.votes}/${mo.voters} voted ›</span></a>`;
+  else if (mo?.winners?.length) {
+    const n = mo.counts[mo.winners[0]] || 0;
+    motm = `<a class="lr-motm" href="#/match/${m.id}/motm"><span>★ MOTM</span><b style="font-weight:normal;color:var(--wh)">${mo.winners.map((w) => esc(pname(w))).join(' &amp; ')}</b><span class="spacer"></span><span class="dim">${n} vote${n === 1 ? '' : 's'} ›</span></a>`;
+  }
+  const links = [
+    m.ratings?.open && m.ratings.can_rate ? `<a class="btn" href="#/rate/${m.id}">⭐ Rate</a>` : '',
+    m.photo ? `<a class="btn ghost" href="${photoUrl(m.photo)}" target="_blank" rel="noopener">Photo</a>` : '<label class="btn ghost">+ Photo<input type="file" accept="image/*" id="photoin" hidden></label>',
+    m.video_url ? `<a class="btn ghost" href="${esc(m.video_url)}" target="_blank" rel="noopener">▶ Video</a>` : '',
+    `<a class="btn ghost" href="#/match/${m.id}">More ›</a>`,
+  ].filter(Boolean);
+  return `<section class="lastres"><div class="ph2">Last result<span class="spacer"></span><span class="sub">${fmtShort(m.starts_at)} · FT</span></div>
+    <div class="lr-score"><span class="ta">${esc(m.team_a_name)}</span><span class="s">${m.score_a ?? 0}-${m.score_b ?? 0}</span><span class="tb">${esc(m.team_b_name)}</span></div>
+    ${m.goals.length ? `<div class="lr-goals"><div class="A">${side('A')}</div><div class="B">${side('B')}</div></div>` : ''}
+    ${motm}
+    <div class="lr-links" style="grid-template-columns:repeat(${links.length},1fr)">${links.join('')}</div></section>`;
+}
+
+// One-line news link
+function newsLine() {
+  const n = (S.news || [])[0];
+  if (!n) return '';
+  return `<a class="newsline" href="#/news"><span class="lb">News${S.newsUnread ? ` · <span class="nb">${S.newsUnread}</span>` : ''}</span><span class="hl">${esc(n.title)}</span><span class="go">›</span></a>`;
+}
+
+// Squad on home: two-column IN list + collapsible groups; admins can switch to manage mode
+function squadBlock(m) {
+  const L = squadLists(m), H = S.home, admin = S.me.is_admin;
+  const mine = L.byPid[S.me.id];
+  // + Guest: admins, or a player who is IN with a place (not on the waiting list)
+  const canGuest = admin || (m.status === 'upcoming' && !S.me.is_spectator && mine?.status === 'in' && !mine.reserve);
+  // paid: counts the players with a place (the waiting list doesn't pay yet)
+  const sub = admin && L.ins.length ? `${L.ins.filter((a) => a.paid).length}/${L.ins.length} paid` : `${L.ins.length} in`;
+  const head = `<div class="ph2">Squad<span class="spacer"></span><span class="sub">${sub}</span>${canGuest && !(admin && H.manage) ? '<button class="btn sm" data-act="guest">+ Guest</button>' : ''}${admin ? `<button class="btn sm ${H.manage ? 'on' : ''}" data-act="manage">${H.manage ? '✓ Manage' : 'Manage'}</button>` : ''}</div>`;
+  if (admin && H.manage) {
+    const row = (pid, st, n) => {
+      const p = S.pmap[pid]; if (!p) return '';
+      const a = L.byPid[pid];
+      return `<div class="sq-m ${pid === S.me.id ? 'me' : ''}"><span class="nm">${n != null ? `${n} ` : ''}${esc(p.name)}${st === 'in' || st === 'res' ? roleTag(m, pid) : ''}${p.is_guest ? ' <span class="tag guest">GUEST</span>' : ''}</span>${p.is_guest ? guestX(pid, a) : statusCtl(pid, st)}${paidCtl(a, st)}</div>`;
+    };
+    const h = (t, list) => (list.length ? `<div class="sq-m-h">${t} (${list.length})</div>` : '');
+    // spectators who haven't replied are listed under Watching (so an admin can set them) but not counted
+    const watchers = [...L.watch.map((a) => a.player_id), ...L.specsNone.map((p) => p.id)];
+    return `<section class="sq2" id="squad">${head}
+      <div class="sq-m-h">Playing (${L.ins.length})</div>${L.ins.map((a, i) => row(a.player_id, 'in', i + 1)).join('')}
+      ${h('Waiting', L.res)}${L.res.map((a, i) => row(a.player_id, 'res', i + 1)).join('')}
+      ${watchers.length ? `<div class="sq-m-h">Watching (${L.watch.length})</div>` : ''}${watchers.map((pid) => row(pid, L.byPid[pid] ? 'watch' : 'none')).join('')}
+      ${h('Out', L.outs)}${L.outs.map((a) => row(a.player_id, 'out')).join('')}
+      ${h('No reply', L.none)}${L.none.map((p) => row(p.id, 'none')).join('')}</section>`;
+  }
+  const item = (pid, n, playing) => {
+    const p = S.pmap[pid]; if (!p) return '';
+    const inner = `${n != null ? `<span class="n">${n}</span>` : ''}<span class="nm">${esc(p.name)}</span>${playing && inGoal(m, pid) ? '<span class="gk">GK</span>' : ''}${p.is_guest ? `<span class="gst">+1</span>${m.status === 'upcoming' ? guestX(pid, L.byPid[pid]) : ''}` : ''}`;
+    return p.is_guest ? `<a class="sq-p" data-guest="${pid}">${inner}</a>` : `<a class="sq-p ${pid === S.me.id ? 'me' : ''}" href="#/player/${pid}">${inner}</a>`;
+  };
+  const mineRes = L.res.some((a) => a.player_id === S.me.id);
+  const grp = (key, label, pids, numbered) => {
+    if (!pids.length) return '';
+    const open = H.groups[key] ?? (key === 'wait' && mineRes);
+    return `<div class="grp ${open ? 'open' : ''}" data-grp="${key}"><button class="grp-t"><span class="k ${key}"></span>${label} (${pids.length})<span class="spacer"></span><span class="peek">${esc(pids.map((pid) => surnameOf(S.pmap[pid]?.name || '?')).join(', '))}</span><span class="arr">›</span></button>
+      <div class="grp-b">${pids.map((pid, i) => item(pid, numbered ? i + 1 : null, key === 'wait')).join('')}</div></div>`;
+  };
+  return `<section class="sq2" id="squad">${head}
+    ${L.ins.length ? `<div class="sq-in" style="--rows:${Math.ceil(L.ins.length / 2)}">${L.ins.map((a, i) => item(a.player_id, i + 1, true)).join('')}</div>` : '<p class="muted" style="padding:6px 8px;margin:0">Nobody yet — be the first!</p>'}
+    ${grp('wait', 'Waiting', L.res.map((a) => a.player_id), true)}
+    ${grp('watch', 'Watching', L.watch.map((a) => a.player_id))}
+    ${grp('out', 'Out', L.outs.map((a) => a.player_id))}
+    ${grp('nr', 'No reply', L.none.map((p) => p.id))}</section>`;
+}
+
+let homeTimer = null;
+async function viewHome(v) {
+  const seq = S.routeSeq, H = S.home;
+  let todo = [];
+  const loadTodo = () => api('GET', '/api/todo').then((r) => (todo = r.items)).catch(() => {});
+  await Promise.all([loadPlayers(), loadMatches(), loadTodo()]);
+  const get = (id) => (id ? api('GET', `/api/matches/${id}`).then((r) => r.match) : null);
+  let [m, lm] = await Promise.all([get(S.nextId), S.lastId && S.lastId !== S.nextId ? get(S.lastId).catch(() => null) : null, loadNews().catch(() => {})]);
+  const setM = (nm) => { m = nm; draw(); loadTodo().then(draw); };
+  const draw = () => {
+    if (!v.isConnected || seq !== S.routeSeq) return;
+    const liveNow = m && m.status === 'upcoming' && m.clock_started;
+    const td = todoHtml(todo.filter((t) => !(m && t.match_id === m.id && ((t.type === 'predict' && m.predictions?.mine) || (t.type === 'reply' && m.my_status)))));
+    const last = lm ? lastResultHtml(lm) : '';
+    v.innerHTML = m
+      ? `${liveNow ? liveTopHtml(m) : ''}${matchCardHtml(m, lm)}${td}${last}${newsLine()}${squadBlock(m)}`
+      : `${td}${last}${newsLine()}<section class="mcard"><div class="mcard-h">Next match</div><div class="mcard-b"><div class="empty-state"><div class="ico">NO MATCH</div>
+        <p>No match scheduled yet.</p>${S.me.is_admin ? '<a class="btn primary" href="#/admin/matches/new">Schedule a match</a>' : '<p>Ask an admin to create one.</p>'}</div>
+        ${S.me.is_admin && alertCount(lm) ? admStrip(null, lm) : ''}</div></section>`;
+    if (m) bindMatch(v, m, setM);
+    if (lm) bindPhoto(v, lm, (nl) => { lm = nl; draw(); });
+    $$('.adm-al', v).forEach((el) => bindAlerts(el, el.dataset.al === 'm' ? m : lm, draw));
+    const at = $('.adm-t', v);
+    if (at) at.onclick = () => {
+      H.adm = at.parentElement.classList.toggle('open');
+      $('.arr', at).textContent = H.adm ? '▾' : '▸';
+      try { sessionStorage.setItem('fm_adm', H.adm ? '1' : '0'); } catch {}
+    };
+    const mg = $('[data-act="manage"]', v);
+    if (mg) mg.onclick = () => { H.manage = !H.manage; draw(); };
+    $$('.grp-t', v).forEach((b) => (b.onclick = () => { const g = b.parentElement; H.groups[g.dataset.grp] = g.classList.toggle('open'); }));
+    $$('[data-open]', v).forEach((b) => (b.onclick = () => {
+      const g = $(`.grp[data-grp="${b.dataset.open}"]`, v);
+      if (g) { g.classList.add('open'); H.groups[g.dataset.grp] = true; }
+      (g || $('#squad', v))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }));
+    $$('[data-guest]', v).forEach((b) => (b.onclick = () => {
+      const a = m.attendance.find((x) => x.player_id === Number(b.dataset.guest));
+      toast(`${S.pmap[b.dataset.guest]?.name || 'Guest'} · guest${a?.invited_by ? ` of ${S.pmap[a.invited_by]?.name || '?'}` : ''}`);
+    }));
+    const rq = $('[data-todo="reply"]', v);
+    if (rq) rq.onclick = () => {
+      const card = $('.mcard', v);
+      ($('.choice3', v) || card)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (card) { card.classList.remove('focus'); void card.offsetWidth; card.classList.add('focus'); }
+    };
+  };
+  draw();
+  // while the game is live, refresh the score like the live page does
+  clearTimeout(homeTimer);
+  const tick = async () => {
+    if (!v.isConnected || seq !== S.routeSeq || !m || m.status !== 'upcoming' || !m.clock_started) return;
+    try { m = await get(m.id); draw(); } catch {}
+    homeTimer = setTimeout(tick, 15000);
+  };
+  if (m && m.clock_started) homeTimer = setTimeout(tick, 15000);
+}
+
 async function viewMatch(id, focus) {
   const v = mount('match');
-  const isHome = !id;
-  let todo = [];
-  await Promise.all([loadPlayers(), loadMatches(), isHome ? api('GET', '/api/todo').then((r) => (todo = r.items)).catch(() => {}) : null]);
-  id = id || S.nextId;
-  if (!id) {
-    // no match queued: the to-do, alerts (e.g. ratings still open from the last game) and news still show
-    const last = S.matches.find((x) => x.status === 'played');
-    const [lm] = await Promise.all([S.me.is_admin && last ? api('GET', `/api/matches/${last.id}`).then((r) => r.match).catch(() => null) : null, loadNews().catch(() => {})]);
-    const draw = () => {
-      v.innerHTML = `${todoHtml(todo)}${lm ? alertsHtml(lm) : ''}${newsStrip()}<div class="panel"><div class="panel-h">Next Match</div><div class="empty-state"><div class="ico">NO MATCH</div>
-        <p>No match scheduled yet.</p>${S.me.is_admin ? '<a class="btn primary" href="#/admin/matches/new">Schedule a match</a>' : '<p>Ask an admin to create one.</p>'}</div></div>`;
-      if (lm) bindAlerts(v, lm, draw);
-    };
-    draw();
-    return;
-  }
+  if (!id) return viewHome(v);
+  await Promise.all([loadPlayers(), loadMatches()]);
   const [{ match: m }] = await Promise.all([api('GET', `/api/matches/${id}`), loadNews().catch(() => {})]);
   const render = (m) => {
-    const mine = m.attendance.find((a) => a.player_id === S.me.id);
     const open = m.status === 'upcoming';
     const played = m.status === 'played' && m.score_a != null;
     const liveNow = m.status === 'upcoming' && m.clock_started;
     v.innerHTML = `
-    ${isHome ? todoHtml(todo.filter((t) => !(t.type === 'predict' && t.match_id === m.id && m.predictions?.mine))) : ''}
     ${liveNow ? `<a class="livestrip" href="#/live/${m.id}"><span><span class="flash">●</span> LIVE</span> <b><span class="chip-team A"></span> ${m.score_a ?? 0}-${m.score_b ?? 0} <span class="chip-team B" style="outline:1px solid #fff"></span></b> <span>WATCH ›</span></a>` : ''}
     ${S.me.is_admin ? alertsHtml(m) : ''}
     ${newsStrip()}
     <div class="grid2">
       <div>
-        <div class="panel"><div class="panel-h">${id === S.nextId ? 'Next Match' : 'Match'}<span class="spacer"></span>
-          ${S.me.is_admin ? `<button class="btn sm" id="share">Share to WhatsApp</button> <a class="btn sm" href="#/admin/matches/${m.id}">Edit</a>` : ''}</div>
+        <div class="panel"><div class="panel-h${id === S.nextId && open ? ' k-ye' : ''}">${id === S.nextId ? 'Next Match' : 'Match'}<span class="spacer"></span>
+          ${S.me.is_admin ? `<button class="btn sm" data-act="share">Share to WhatsApp</button> <a class="btn sm" href="#/admin/matches/${m.id}">Edit</a>` : ''}</div>
           <div class="panel-b">
             ${fixtureHeader(m)}
             ${played ? `<div class="scoreline">${esc(m.team_a_name)} ${m.score_a} – ${m.score_b} ${esc(m.team_b_name)}<small>Full time</small></div>` : ''}
-            ${open && S.me.is_spectator ? `<div class="specnote">👀 <b class="c">YOU'RE A SPECTATOR</b><br>Follow the game and keep the score: the <b class="g">LIVE SCORE</b> opens on the <b class="g">TEAMS</b> page 30 min before kick-off.
-              <div class="big-choice"><button class="btn watch ${m.my_status === 'watch' ? 'chosen' : ''}" data-st="watch">${m.my_status === 'watch' ? '✓ WATCHING' : '👀 I\'M COMING TO WATCH'}</button></div>
-              <div class="muted">${m.my_status === 'watch' ? 'After the game you can vote man of the match and rate the players. Tap again to cancel.' : 'Coming to the game? Tap so you can vote MOTM and rate players afterwards.'}</div></div>` : ''}
-            ${open && !S.me.is_spectator ? `
-              <div class="big-choice">
-                <button class="btn in ${m.my_status === 'in' ? 'chosen' : m.my_status ? 'idle' : ''}" data-st="in">IN</button>
-                <button class="btn out ${m.my_status === 'out' ? 'chosen' : m.my_status ? 'idle' : ''}" data-st="out">OUT</button>
-                <button class="btn watch ${m.my_status === 'watch' ? 'chosen' : m.my_status ? 'idle' : ''}" data-st="watch">👀 NOT PLAYING, COMING TO WATCH</button>
-              </div>
-              <div class="muted" style="text-align:center">${
-                !mine ? 'You haven\'t replied yet.' : mine.reserve ? '<span class="y">WAITING LIST</span> — you\'ll move up if someone drops out.' :
-                mine.status === 'in' ? '<span class="g flash">YOU\'RE IN.</span> See you on the pitch!' :
-                mine.status === 'watch' ? '<span class="c">👀 WATCHING.</span> You can vote man of the match and rate players after the game.' : 'You\'re marked as not coming.'}</div>
-              ${mine?.status === 'in' && S.me.position === 'GK' ? `<div class="gkchoice"><span class="dim">This week:</span>
-                <button class="btn sm ${inGoal(m, S.me.id) ? 'primary' : 'ghost'}" data-myrole="gk">🧤 In goal</button>
-                <button class="btn sm ${inGoal(m, S.me.id) ? 'ghost' : 'primary'}" data-myrole="out">⚽ Outfield</button></div>` : ''}` : ''}
+            ${choiceHtml(m)}
           </div>
         </div>
-        ${m.goals.length || played ? `<div class="panel"><div class="panel-h">${played ? 'Result' : 'Goals'}<span class="spacer"></span>${played ? '<button class="btn sm" id="report">Share report</button>' : ''}</div><div class="panel-b">${m.goals.length ? scorersHtml(m) + goalTimeline(m) : '<span class="dim">No goals were recorded live.</span>'}${pointsHtml(m)}</div></div>` : ''}
+        ${m.goals.length || played ? `<div class="panel"><div class="panel-h${played ? ' k-gr' : ''}">${played ? 'Result' : 'Goals'}<span class="spacer"></span>${played ? '<button class="btn sm" id="report">Share report</button>' : ''}</div><div class="panel-b">${m.goals.length ? scorersHtml(m) + goalTimeline(m) : '<span class="dim">No goals were recorded live.</span>'}${pointsHtml(m)}</div></div>` : ''}
         ${photoPanel(m)}
         ${videoPanel(m)}
         ${m.predictions ? predHtml(m) : ''}
@@ -281,30 +597,18 @@ async function viewMatch(id, focus) {
         ${m.ratings ? ratingsPanel(m) : ''}
         <div class="panel"><div class="panel-h">Teams</div><div class="panel-b">
           ${m.lineup_published ? `<div class="btn-row"><a class="btn" href="#/tactics/${m.id}">View line-up ›</a>
-              ${m.status === 'played' ? `<a class="btn ghost" href="#/live/${m.id}">Edit goals</a>` : ''}</div>`
+              ${m.status === 'played' && m.can_edit_goals ? `<a class="btn ghost" href="#/live/${m.id}">Edit goals</a>` : ''}</div>`
             : S.me.is_admin ? `<p class="muted">Teams not published yet.</p><a class="btn primary" href="#/tactics/${m.id}">Pick teams ›</a>`
             : '<p class="muted">The manager hasn\'t announced the teams yet.</p>'}
         </div></div>
       </div>
-      <div class="panel"><div class="panel-h">Squad<span class="spacer"></span>${(open && !S.me.is_spectator) || S.me.is_admin ? '<button class="btn sm" id="addguest">+ Guest</button>' : ''}<span class="sub">${S.me.is_admin && m.attendance.some((a) => a.status === 'in')
-          ? `${m.attendance.filter((a) => a.status === 'in' && a.paid).length}/${m.attendance.filter((a) => a.status === 'in').length} paid` : 'first come, first served'}</span></div>
+      <div class="panel"><div class="panel-h">Squad<span class="spacer"></span>${(open && !S.me.is_spectator) || S.me.is_admin ? '<button class="btn sm" data-act="guest">+ Guest</button>' : ''}<span class="sub">${S.me.is_admin && m.attendance.some((a) => a.status === 'in' && !a.reserve)
+          ? `${m.attendance.filter((a) => a.status === 'in' && !a.reserve && a.paid).length}/${m.attendance.filter((a) => a.status === 'in' && !a.reserve).length} paid` : 'first come, first served'}</span></div>
         <div class="table-wrap"><table class="fm"><thead><tr><th class="num">#</th><th></th><th>Name</th><th class="hide-sm">Pos</th><th class="hide-sm">Ability</th><th>Paid</th><th></th></tr></thead>
         <tbody>${squadRows(m)}</tbody></table></div>
       </div>
     </div>`;
-    $$('[data-st]', v).forEach((b) => (b.onclick = async () => {
-      const st = b.dataset.st === m.my_status ? 'none' : b.dataset.st;
-      try { const r = await api('POST', `/api/matches/${m.id}/attendance`, { status: st }); render(r.match); } catch (e) { fail(e); }
-    }));
-    $$('[data-myrole]', v).forEach((b) => (b.onclick = async () => {
-      try { const r = await api('POST', `/api/matches/${m.id}/role`, { role: b.dataset.myrole }); render(r.match); toast(b.dataset.myrole === 'gk' ? 'In goal this week' : 'Outfield this week'); } catch (e) { fail(e); }
-    }));
-    $$('.admin-status', v).forEach((s) => (s.onchange = async () => {
-      try { const r = await api('POST', `/api/matches/${m.id}/attendance`, { status: s.value, player_id: Number(s.dataset.pid) }); render(r.match); toast('Updated'); } catch (e) { fail(e); }
-    }));
-    $$('[data-paid]', v).forEach((b) => (b.onclick = async () => {
-      try { const r = await api('POST', `/api/matches/${m.id}/paid`, { player_id: Number(b.dataset.paid), paid: b.dataset.v === '1' }); render(r.match); } catch (e) { fail(e); }
-    }));
+    bindMatch(v, m, render);
     const pf = $('#predf', v);
     if (pf) {
       const val = (k) => Number(pf.dataset[k]);
@@ -319,13 +623,6 @@ async function viewMatch(id, focus) {
     $$('[data-vote]', v).forEach((b) => (b.onclick = async () => {
       try { const r = await api('POST', `/api/matches/${m.id}/motm`, { player_id: Number(b.dataset.vote) }); render(r.match); toast('Vote saved'); } catch (e) { fail(e); }
     }));
-    $$('[data-rmguest]', v).forEach((b) => (b.onclick = async () => {
-      const g = S.pmap[b.dataset.rmguest];
-      if (!confirm(`Remove guest ${g?.name} from this match?`)) return;
-      try { const r = await api('DELETE', `/api/matches/${m.id}/guests/${b.dataset.rmguest}`); render(r.match); toast('Guest removed'); } catch (e) { fail(e); }
-    }));
-    const ag = $('#addguest', v);
-    if (ag) ag.onclick = () => guestForm(m, async (fresh) => { await loadPlayers(); render(fresh); });
     const rp = $('#report', v);
     if (rp) rp.onclick = () => shareReport(m);
     bindPhoto(v, m, (nm) => render(nm));
@@ -333,8 +630,6 @@ async function viewMatch(id, focus) {
     if (vs) vs.onclick = () => shareVideo(m);
     const ve = $('#videdit', v);
     if (ve) ve.onclick = () => videoForm(m, (nm) => render(nm));
-    const sh = $('#share', v);
-    if (sh) sh.onclick = () => shareMatch(m);
     if (S.me.is_admin) bindAlerts(v, m, () => render(m));
     if (focus) { const t = document.getElementById(focus); if (t) { t.scrollIntoView({ block: 'start' }); t.classList.add('focus'); } focus = null; }
   };
@@ -350,21 +645,22 @@ function newsStrip() {
 // ---------- personal to-do on the main page ----------
 function todoHtml(items) {
   if (!items || !items.length) return '';
-  const left = (iso) => { const h = (Date.parse(iso) - Date.now()) / 3.6e6; return h < 1 ? 'closes soon' : h < 24 ? `${Math.round(h)}h left` : `until ${fmtShort(iso)} ${fmtTime(iso)}`; };
-  const row = (t) => {
-    if (t.type === 'email') return `<a class="todo-item c" href="#/email"><span class="ti">📧</span><span class="tt"><b>ADD YOUR EMAIL</b>
-      <span class="dim">for the match videos on YouTube · takes 10 seconds</span></span><span class="go">›</span></a>`;
-    if (t.type === 'motm') return `<a class="todo-item m" href="#/match/${t.match_id}/motm"><span class="ti">★</span><span class="tt"><b>VOTE MAN OF THE MATCH</b>
-      <span class="dim">${esc(t.label)} · ${left(t.closes_at)}</span></span><span class="go">›</span></a>`;
-    if (t.type === 'rate') return `<a class="todo-item y" href="#/rate/${t.match_id}"><span class="ti">⭐</span><span class="tt"><b>RATE THE PLAYERS${t.done ? ` (${t.done}/${t.total})` : ''}</b>
-      <span class="dim">${esc(t.label)} · ${left(t.closes_at)}</span></span><span class="go">›</span></a>`;
-    if (t.type === 'poll') return `<a class="todo-item g" href="#/poll"><span class="ti">🍽</span><span class="tt"><b>VOTE: ${esc(t.title.toUpperCase())}</b>
-      <span class="dim">${t.count} voted so far · ${left(t.closes_at)}</span></span><span class="go">›</span></a>`;
-    return `<a class="todo-item c" href="#/match/${t.match_id}/predict"><span class="ti">🔮</span><span class="tt"><b>PREDICT THE SCORE</b>
-      <span class="dim">${fmtShort(t.starts_at)} ${fmtTime(t.starts_at)} · ${t.count} guess${t.count === 1 ? '' : 'es'} so far</span></span><span class="go">›</span></a>`;
+  const hours = (iso) => (Date.parse(iso) - Date.now()) / 3.6e6;
+  const left = (iso) => { const h = hours(iso); return h < 1 ? 'closes soon' : h < 24 ? `${Math.round(h)}h left` : `to ${DAYS[dt(iso).getDay()]}`; };
+  const row = (t, i) => {
+    const [href, ico, text, tm, hot] =
+      t.type === 'reply' ? [null, '✋', `Reply for ${DAYS_FULL[dt(t.starts_at).getDay()]}`, t.capacity - t.count_in > 0 ? `${t.capacity - t.count_in} spot${t.capacity - t.count_in > 1 ? 's' : ''} left` : 'full', true]
+      : t.type === 'motm' ? [`#/match/${t.match_id}/motm`, '★', 'Vote man of the match', left(t.closes_at), hours(t.closes_at) < 24]
+      : t.type === 'rate' ? [`#/rate/${t.match_id}`, '⭐', `Rate the players${t.done ? ` ${t.done}/${t.total}` : ''}`, left(t.closes_at), hours(t.closes_at) < 12]
+      : t.type === 'poll' ? ['#/poll', '🍽', `Vote: ${t.title}`, `to ${DAYS[dt(t.closes_at).getDay()]}`, hours(t.closes_at) < 12]
+      : t.type === 'email' ? ['#/email', '📧', 'Add your email', '10 sec', false]
+      : [`#/match/${t.match_id}/predict`, '🔮', `Predict ${DAYS[dt(t.starts_at).getDay()]}'s score`, `${t.count} guess${t.count === 1 ? '' : 'es'}`, false];
+    const urgent = (i === 0 && t.type === 'reply') || (t.closes_at && hours(t.closes_at) < 12);
+    // MOTM / rate: which match (two rows of the same kind must be told apart)
+    const sub = (t.type === 'motm' || t.type === 'rate') && t.label ? `${t.label}${t.starts_at ? ` · ${fmtShort(t.starts_at)}` : ''}` : '';
+    return `<a class="td2-r ${urgent ? 'urgent' : ''}" ${href ? `href="${href}"` : `data-todo="${t.type}"`}><span class="ti">${ico}</span><span class="tt">${esc(text)}${sub ? `<small>${esc(sub)}</small>` : ''}</span><span class="tm ${hot ? 'hot' : ''}">${esc(tm)}</span><span class="go">›</span></a>`;
   };
-  return `<div class="panel todo"><div class="panel-h" style="background:var(--ye);color:#000">📋 Your to-do<span class="spacer"></span><span class="nb flash">${items.length}</span></div>
-    <div class="panel-b">${items.map(row).join('')}</div></div>`;
+  return `<section class="td2"><div class="td2-h">Your to-do · ${items.length}</div>${items.map(row).join('')}</section>`;
 }
 
 // ---------- player ratings ----------
@@ -373,12 +669,12 @@ function ratingsPanel(m) {
   const closes = `${fmtShort(R.closes_at)} ${fmtTime(R.closes_at)}`;
   if (R.open) {
     const done = Object.keys(R.mine).length;
-    return `<div class="panel"><div class="panel-h" style="background:var(--ye);color:#000">⭐ Player ratings<span class="spacer"></span><span class="sub">${R.raters}/${R.eligible} rated</span></div><div class="panel-b">
+    return `<div class="panel"><div class="panel-h k-ye">⭐ Player ratings<span class="spacer"></span><span class="sub">${R.raters}/${R.eligible} rated</span></div><div class="panel-b">
       ${R.can_rate ? `<a class="btn ${done < R.to_rate ? 'primary flash-soft' : 'ghost'}" href="#/rate/${m.id}" style="width:100%">${done ? `⭐ Your ratings: ${done}/${R.to_rate} — edit` : '⭐ Rate the players (1 min)'}</a>` : '<span class="muted">Only players who played (or watched) can rate.</span>'}
       <p class="dim" style="font-size:17px;margin:6px 0 0">Open until ${closes}. Averages are revealed when rating closes.</p></div></div>`;
   }
   if (!R.results.length) return '';
-  return `<div class="panel"><div class="panel-h" style="background:var(--ye);color:#000">⭐ Player ratings<span class="spacer"></span><span class="sub">${R.raters} raters</span></div><div class="panel-b rlist">
+  return `<div class="panel"><div class="panel-h k-gr">⭐ Player ratings<span class="spacer"></span><span class="sub">${R.raters} raters</span></div><div class="panel-b rlist">
     ${R.results.filter((r) => S.pmap[r.player_id]).map((r, i) => { const team = m.lineup.find((l) => l.player_id === r.player_id)?.team;
       return `<div class="rrow"><span class="dim">${i + 1}</span><span class="chip-team ${team}"></span><a class="plink nm" href="#/player/${r.player_id}">${esc(shortName(S.pmap[r.player_id].name).toUpperCase())}</a>
         <span class="rbar"><i style="width:${r.avg * 10}%" class="${ratingCls(r.avg)}"></i></span><b class="${ratingCls(r.avg)}">${r.avg.toFixed(1)}</b>${i === 0 ? ' <span class="y">★</span>' : ''}</div>`; }).join('')}
@@ -407,7 +703,7 @@ async function viewRate(id) {
       <div class="rbtns">${Array.from({ length: 10 }, (_, i) => i + 1).map((n) => `<button class="rb ${cur === n ? 'on' : ''}" data-s="${n}">${n}</button>`).join('')}</div></div>`; };
   const draw = () => {
     const done = Object.keys(mine).length;
-    v.innerHTML = `<div class="panel"><div class="panel-h" style="background:var(--ye);color:#000">⭐ Rate the players<span class="spacer"></span><span class="sub">${done}/${R.to_rate}</span></div>
+    v.innerHTML = `<div class="panel"><div class="panel-h k-ye">⭐ Rate the players<span class="spacer"></span><span class="sub">${done}/${R.to_rate}</span></div>
       <div class="panel-b"><div class="y" style="text-align:center;font-size:24px">${esc(m.team_a_name.toUpperCase())} ${m.score_a}-${m.score_b} ${esc(m.team_b_name.toUpperCase())}</div>
       <p class="dim" style="font-size:17px;margin:4px 0 0;text-align:center">1 = awful · 5 = ok · 10 = legend. Anonymous — only averages are shown, after ${fmtShort(R.closes_at)} ${fmtTime(R.closes_at)}. Saved as you tap; tap again to clear.</p></div>
       ${['A', 'B'].map((t) => `<div class="rteam ${t}">${esc((t === 'A' ? m.team_a_name : m.team_b_name).toUpperCase())}</div>${team(t).map(row).join('')}`).join('')}
@@ -434,7 +730,7 @@ function predHtml(m) {
   const A = esc(m.team_a_name.toUpperCase()), B = esc(m.team_b_name.toUpperCase());
   if (!P.locked) {
     const a = P.mine ? P.mine.a : 0, b = P.mine ? P.mine.b : 0;
-    return `<div class="panel" id="predict"><div class="panel-h" style="background:var(--cy);color:#000">🔮 Predict the score<span class="spacer"></span><span class="sub">${P.count} guess${P.count === 1 ? '' : 'es'}</span></div>
+    return `<div class="panel" id="predict"><div class="panel-h k-ye">🔮 Predict the score<span class="spacer"></span><span class="sub">${P.count} guess${P.count === 1 ? '' : 'es'}</span></div>
       <div class="panel-b"><div class="pred" id="predf" data-a="${a}" data-b="${b}">
         <div class="pside"><div class="pt A">${A}</div><div class="pstep"><button class="btn sm" data-step="a:-1">−</button><span class="pn" id="pa">${a}</span><button class="btn sm" data-step="a:1">+</button></div></div>
         <div class="pdash">-</div>
@@ -449,7 +745,7 @@ function predHtml(m) {
   const rows = [...P.list].sort((x, y) => (y.score ?? 0) - (x.score ?? 0)).map((x) => `<div class="prow ${x.player_id === S.me.id ? 'me' : ''}">
     <span class="nm">${esc(pname(x.player_id).toUpperCase())}</span><span class="y">${x.a}-${x.b}</span>
     ${played ? `<span class="${x.score === 3 ? 'g' : x.score === 1 ? 'c' : 'dim'}">${x.score === 3 ? '🔮 +3' : x.score === 1 ? '+1' : '0'}</span>` : ''}</div>`).join('');
-  return `<div class="panel"><div class="panel-h" style="background:var(--cy);color:#000">🔮 Predictions<span class="spacer"></span><span class="sub">${played ? 'final' : 'locked'}</span></div>
+  return `<div class="panel"><div class="panel-h${played ? ' k-gr' : ''}">🔮 Predictions<span class="spacer"></span><span class="sub">${played ? 'final' : 'locked'}</span></div>
     <div class="panel-b"><div class="plist">${rows}</div></div></div>`;
 }
 
@@ -482,23 +778,24 @@ function goalTally(m) {
   return { g, a };
 }
 // Goal time: match minute when the clock was started with Kick off, otherwise the clock time it was recorded.
+// Uses the server's goal.minute; falls back to computing it when an older server doesn't send it.
 function goalTime(m, g) {
   if (m.clock_started && m.kicked_off_at) {
-    const min = Math.floor((Date.parse(g.created_at) - Date.parse(m.kicked_off_at)) / 60000) + 1;
-    if (min >= 1 && min < 200) return { label: `${min}'`, minute: true };
+    const min = g.minute !== undefined ? g.minute : matchMinute(Date.parse(g.created_at) - Date.parse(m.kicked_off_at));
+    if (min != null && min >= 1 && min <= 200) return { label: `${min}'`, minute: true };
   }
   return { label: fmtTime(g.created_at), minute: false };
 }
 function goalTimeline(m) {
   let a = 0, b = 0;
-  const rows = [...m.goals].sort((x, y) => Date.parse(x.created_at) - Date.parse(y.created_at)).map((g) => {
+  const rows = [...m.goals].sort((x, y) => Date.parse(x.created_at) - Date.parse(y.created_at) || x.id - y.id).map((g) => {
     g.team === 'A' ? a++ : b++;
     const t = goalTime(m, g);
     return `<div class="tl ${g.team}"><span class="tm ${t.minute ? 'c' : 'dim'}">${t.label}</span><span class="chip-team ${g.team}"></span>
       <span class="who"><a class="plink" href="#/player/${g.scorer_id}">${esc(pname(g.scorer_id).toUpperCase())}</a>${g.own_goal ? ' <span class="r">OG</span>' : ''}${g.assist_id ? ` <span class="c">(${esc(pname(g.assist_id))})</span>` : ''}</span>
       <span class="sc y">${a}-${b}</span></div>`;
   }).join('');
-  const clockNote = m.clock_started ? '' : `<div class="dim" style="font-size:16px;margin-top:4px">Times are when each goal was recorded (kick-off wasn't pressed).</div>`;
+  const clockNote = m.clock_started ? '' : `<div class="dim note" style="margin-top:4px">Times are when each goal was recorded (kick-off wasn't pressed).</div>`;
   return `<div class="timeline">${rows}</div>${clockNote}`;
 }
 function scorersHtml(m) {
@@ -524,11 +821,11 @@ function motmHtml(m) {
   if (!mo.open) {
     if (!mo.winners.length) return `<div class="panel"><div class="panel-h">Man of the match</div><div class="panel-b muted">No votes were cast.</div></div>`;
     const ranked = Object.entries(mo.counts).sort((x, y) => y[1] - x[1]).slice(0, 5);
-    return `<div class="panel"><div class="panel-h" style="background:var(--ma);color:#fff">★ Man of the match</div><div class="panel-b">
+    return `<div class="panel"><div class="panel-h k-gr">★ Man of the match</div><div class="panel-b">
       <div class="motm-win flash-once">${mo.winners.map((w) => esc((S.pmap[w]?.name || '?').toUpperCase())).join(' &amp; ')}</div>
       <table class="fm"><tbody>${ranked.map(([pid, n]) => `<tr><td class="name">${esc(S.pmap[pid]?.name || '?')}</td><td class="num y">${n} vote${n > 1 ? 's' : ''}</td></tr>`).join('')}</tbody></table></div></div>`;
   }
-  return `<div class="panel" id="motm"><div class="panel-h" style="background:var(--ma);color:#fff">★ Vote: man of the match</div><div class="panel-b">
+  return `<div class="panel" id="motm"><div class="panel-h k-ye">★ Vote: man of the match</div><div class="panel-b">
     <p class="muted" style="margin-top:0">${mo.can_vote ? 'Pick one (not yourself).' : 'Only players who played (or watched) can vote.'}
     Closes ${DAYS[closes.getDay()]} ${fmtTime(closes.toISOString())}. <span class="y">${mo.votes}/${mo.voters} voted</span></p>
     ${mo.can_vote ? played.filter((pid) => pid !== S.me.id && S.pmap[pid]).map((pid) =>
@@ -538,7 +835,7 @@ function motmHtml(m) {
 
 // Entry to the live score (on the Teams page). Opens 30 min before kick-off.
 function liveEntry(m) {
-  if (m.status === 'played') return `<div class="liveentry done"><a class="btn ghost" href="#/live/${m.id}">Edit goals ›</a></div>`;
+  if (m.status === 'played') return (m.can_edit_goals ?? S.me.is_admin) ? `<div class="liveentry done"><a class="btn ghost" href="#/live/${m.id}">Edit goals ›</a></div>` : '';
   if (m.live_open) return `<div class="liveentry"><a class="btn danger live-go" href="#/live/${m.id}"><span class="flash">●</span> ${m.clock_started ? 'LIVE NOW — open live score' : 'LIVE SCORE'} ›</a>
     <div class="dim">${m.clock_started ? 'Record goals as they happen.' : 'Press ▶ Kick off there when the game actually starts.'}</div></div>`;
   return `<div class="liveentry closed"><span class="dim">● LIVE SCORE opens at <b class="y">${fmtTime(m.live_opens_at)}</b> (30 min before kick-off)</span></div>`;
@@ -555,15 +852,77 @@ async function viewLive(id) {
       <p>Live score opens at <span class="y">${fmtTime(m.live_opens_at)}</span>, 30 minutes before kick-off.</p><a class="btn" href="#/tactics/${m.id}">‹ Teams</a></div></div>`;
     return;
   }
-  let sheet = null; // { scorer, team, goalId? }
+  // sheet: { mode:'add', scorer, team, when } (assist step) · { mode:'og', when } (own goal picker)
+  //        · { mode:'edit', orig, scorer, assist, og, minute, tab } (change a recorded goal)
+  // when: null (= now) · { ago: 0|1|5 } · { minute: n }   (only for late entry)
+  let sheet = null;
   let busy = false;
+  let undo = null, undoT = null; // { gid, text, at } — the "GOAL! … [UNDO]" bar after recording
 
-  const minute = (iso) => {
-    if (!m.kicked_off_at || !m.clock_started) return '';
-    const d = Math.floor((new Date(iso) - new Date(m.kicked_off_at)) / 60000) + 1;
-    return d > 0 && d < 200 ? d + "'" : '';
-  };
   const teamList = (team) => m.lineup.filter((l) => l.team === team).sort((x, y) => x.slot - y.slot).map((l) => l.player_id).filter((pid) => S.pmap[pid]);
+  const lineTeam = (pid) => m.lineup.find((l) => l.player_id === pid)?.team;
+  const canEdit = () => m.can_edit_goals ?? (m.status !== 'played' || !!S.me.is_admin);
+  // elapsedMin: whole minutes since kick-off (only for thresholds); liveMin: the minute shown on the clock (matchMinute)
+  const elapsedMin = () => (m.kicked_off_at ? Math.max(0, Math.floor((Date.now() - Date.parse(m.kicked_off_at)) / 60000)) : null);
+  const liveMin = () => (m.kicked_off_at ? matchMinute(Date.now() - Date.parse(m.kicked_off_at)) : null);
+  const hasClock = () => !!(m.clock_started && m.kicked_off_at);
+  // the server only lets non-admins press Full time from 30' after kick-off
+  const ftLocked = () => !S.me.is_admin && (!m.kicked_off_at || Date.now() - Date.parse(m.kicked_off_at) < 30 * 60000);
+  // reopened match: the clock ran out long ago, so goals are entered by minute
+  const stale = () => m.status !== 'played' && hasClock() && elapsedMin() > 150;
+  const gMin = (x) => (x.minute !== undefined ? x.minute : m.kicked_off_at ? matchMinute(Date.parse(x.created_at) - Date.parse(m.kicked_off_at)) : null);
+  const maxMin = () => (m.status === 'played' && matchLength(m) ? matchLength(m)
+    : stale() || !m.kicked_off_at ? 200 : Math.min(200, liveMin()));
+  const maxMsg = () => (m.status === 'played' ? `Max ${maxMin()}' — the match ended then` : `Max ${maxMin()}' — that minute hasn't been played yet`);
+  const clampMin = (n) => Math.min(maxMin(), Math.max(1, Math.round(n) || 1));
+  // late entry: adding a goal to a finished match, or the clock says 65'+
+  const lateEntry = () => hasClock() && (m.status === 'played' || elapsedMin() >= 65);
+  const defaultWhen = () => {
+    if (!lateEntry()) return null;
+    if (m.status === 'played') return { minute: maxMin() };
+    if (stale()) return { minute: Math.max(1, ...m.goals.map(gMin).filter(Boolean)) };
+    return { ago: 0 };
+  };
+  const whenBody = () => { const w = sheet && sheet.when; return !w ? {} : w.minute != null ? { minute: w.minute } : w.ago ? { minutes_ago: w.ago } : {}; };
+  const other = (t) => (t === 'A' ? 'B' : 'A');
+  const stepper = (key, val, on) => `<div class="minstep${on ? ' on' : ''}"><button class="btn" data-step="${key}" data-d="-1" aria-label="One minute earlier">−</button><input id="${key}" type="number" inputmode="numeric" min="1" max="${maxMin()}" value="${val}"><span class="u">'</span><button class="btn" data-step="${key}" data-d="1" aria-label="One minute later">+</button></div>`;
+  const whenRow = () => {
+    const w = sheet.when; if (!w) return '';
+    const quick = m.status !== 'played' && !stale();
+    return `<div class="gs-l">When? <span class="dim">${m.status === 'played' ? `match lasted ${maxMin()} min` : quick ? `clock ${liveMin()}'` : 'minute of the goal'}</span></div>
+      <div class="gs-row gs-when">${quick ? [0, 1, 5].map((x) => `<button class="gs-p${w.minute == null && w.ago === x ? ' on' : ''}" data-wago="${x}">${x ? `−${x}${x === 5 ? ' min' : ''}` : 'Now'}</button>`).join('') : ''}
+      ${stepper('wmin', w.minute ?? Math.max(1, liveMin() - w.ago), w.minute != null)}</div>`;
+  };
+  // edit sheet note: the time that goes with the minute in the stepper (the real tap time while the minute is unchanged)
+  const atNote = () => {
+    const x = sheet.orig;
+    const at = sheet.minute === gMin(x) ? x.created_at : new Date(Date.parse(m.kicked_off_at) + (sheet.minute - 1) * 60000).toISOString();
+    return `${sheet.minute === gMin(x) ? 'Recorded at' : 'Moves to'} ${fmtTime(at)} · kick-off ${fmtTime(m.kicked_off_at)}`;
+  };
+  const reload = async () => { try { m = (await api('GET', `/api/matches/${id}`)).match; } catch {} };
+  // someone else changed the same goal (409 duplicate / 404 gone): close the sheet and show the fresh match
+  const goalErr = async (err) => {
+    fail(err);
+    if (/just recorded|not found/i.test(err.message)) { sheet = null; await reload(); draw(); }
+  };
+  const showUndo = (g) => {
+    const t = goalTime(m, g);
+    clearTimeout(undoT); const tt = $('#toast'); if (tt) tt.hidden = true; // same spot as the undo bar
+    undo = { gid: g.id, at: Date.now(), text: `${g.own_goal ? 'Own goal' : 'Goal!'} ${pname(g.scorer_id)}${t.minute ? ' ' + t.label : ''}`,
+      sub: `${g.assist_id ? `assist ${pname(g.assist_id)} · ` : ''}${g.team === 'A' ? m.team_a_name : m.team_b_name} ${m.score_a ?? 0}-${m.score_b ?? 0}` };
+    undoT = setTimeout(() => { undo = null; const u = $('.undotoast', v); if (u) u.remove(); const r = $('.feed .fi.new', v); if (r) r.classList.remove('new'); }, 6000);
+  };
+  const record = async (body, text) => {
+    if (busy) return; busy = true;
+    const before = new Set(m.goals.map((g) => g.id));
+    try {
+      m = (await api('POST', `/api/matches/${m.id}/goals`, { ...body, ...whenBody() })).match;
+      const mine = m.goals.filter((g) => !before.has(g.id) && g.scorer_id === body.scorer_id).sort((x, y) => y.id - x.id)[0];
+      sheet = null;
+      if (mine) showUndo(mine); else toast(text);
+      draw();
+    } catch (err) { await goalErr(err); } finally { busy = false; }
+  };
 
   const draw = () => {
     if (!m.lineup_published || !m.lineup.length) {
@@ -573,74 +932,176 @@ async function viewLive(id) {
     }
     const { g, a } = goalTally(m);
     const ended = m.status === 'played';
-    const elapsed = m.kicked_off_at ? Math.max(0, Math.floor((Date.now() - new Date(m.kicked_off_at)) / 60000)) : null;
-    const col = (team) => `<div class="${team}"><h5>${esc(team === 'A' ? m.team_a_name : m.team_b_name)}</h5>
-      ${teamList(team).map((pid) => `<button class="pbtn ${sheet && sheet.scorer === pid ? 'hot' : ''}" data-scorer="${pid}" data-team="${team}">
-        <span class="pn">${esc(shortName(S.pmap[pid].name))}</span><span class="g">${'⚽'.repeat(g[pid] || 0)}${' A'.repeat(a[pid] || 0)}</span></button>`).join('')}</div>`;
-    const feed = [...m.goals].reverse().map((x) => `<div class="fi" data-goal="${x.id}">
-        <span class="min">${minute(x.created_at)}</span><span class="chip-team ${x.team}"></span>
+    const edit = canEdit();
+    const elapsed = elapsedMin();
+    const tname = (t) => (t === 'A' ? m.team_a_name : m.team_b_name);
+    const name = (pid) => esc(shortName(S.pmap[pid]?.name || '?'));
+    const col = (team) => `<div class="${team}"><h5>${esc(tname(team))}</h5>
+      ${teamList(team).map((pid) => `<button class="pbtn ${sheet && sheet.mode === 'add' && sheet.scorer === pid ? 'hot' : ''}${edit ? '' : ' ro'}" ${edit ? `data-scorer="${pid}" data-team="${team}"` : 'disabled'}>
+        <span class="pn">${name(pid)}</span><span class="g">${'⚽'.repeat(g[pid] || 0)}${' A'.repeat(a[pid] || 0)}</span></button>`).join('')}</div>`;
+    const feed = [...m.goals].reverse().map((x) => { const t = goalTime(m, x); return `<div class="fi${edit ? ' can' : ''}${undo && undo.gid === x.id ? ' new' : ''}"${edit ? ` data-goal="${x.id}" role="button" tabindex="0"` : ''}>
+        <span class="min${t.minute ? '' : ' dim'}">${t.label}</span><span class="chip-team ${x.team}"></span>
         <span class="what">${esc(pname(x.scorer_id).toUpperCase())}${x.own_goal ? ' <span class="r">OG</span>' : ''}${x.assist_id ? ` <span class="c">(${esc(pname(x.assist_id))})</span>` : ''}</span>
-        <span class="by dim">by ${esc(pname(x.created_by))}</span><button class="x" data-del="${x.id}" title="Undo">✕</button></div>`).join('');
+        <span class="by dim">by ${esc(pname(x.created_by))}</span>${edit ? `<button class="x" data-del="${x.id}" title="Remove goal" aria-label="Remove goal">✕</button>` : ''}</div>`; }).join('');
 
     let sheetHtml = '';
-    if (sheet) {
-      const mates = teamList(sheet.team).filter((pid) => pid !== sheet.scorer);
-      const editing = sheet.goalId != null;
-      sheetHtml = `<div class="sheet-bg"></div><div class="sheet">
-        <h4>${editing ? 'Change assist for' : '⚽'} ${esc(pname(sheet.scorer).toUpperCase())}${editing ? '' : ' scores!'} ${editing ? '' : 'Assist?'}</h4>
-        <div class="grid">${mates.map((pid) => `<button class="btn" data-assist="${pid}">${esc(shortName(S.pmap[pid].name))}</button>`).join('')}
-          <button class="btn ghost" data-assist="">No assist</button></div>
-        <div class="sheet-foot">${editing ? '' : `<button class="btn sm danger" id="og">Own goal</button>`}<span class="spacer"></span><button class="btn sm ghost" id="cancel">Cancel</button></div>
-      </div>`;
+    if (sheet && edit) {
+      let body = '';
+      if (sheet.mode === 'add') {
+        const mates = teamList(sheet.team).filter((pid) => pid !== sheet.scorer);
+        body = `<h4>⚽ ${esc(pname(sheet.scorer).toUpperCase())} scores! Assist?</h4>${whenRow()}
+          <div class="grid">${mates.map((pid) => `<button class="btn" data-assist="${pid}">${name(pid)}</button>`).join('')}
+            <button class="btn ghost" data-assist="">No assist</button></div>
+          <div class="sheet-foot"><button class="btn danger" id="og">Own goal</button><span class="spacer"></span><button class="btn ghost" id="cancel">Cancel</button></div>`;
+      } else if (sheet.mode === 'og') {
+        body = `<h4>Own goal by…<span class="spacer"></span><button class="gx" id="cancel" aria-label="Close">✕</button></h4>
+          <div class="gs-note gs-left">Tap the player who put it in his own net. The goal counts for the other team.</div>${whenRow()}
+          ${['A', 'B'].map((t) => `<div class="gs-l"><span><span class="chip-team ${t}"></span> ${esc(tname(t))}</span><span class="dim">goal for ${esc(tname(other(t)))}</span></div>
+            <div class="gs-grid">${teamList(t).map((pid) => `<button class="gs-p" data-ogby="${pid}">${name(pid)}</button>`).join('')}</div>`).join('')}`;
+      } else {
+        // tab = the side the scorer is picked from; the goal counts for that side, or the other one when it's an own goal
+        const sc = sheet.scorer, side = sheet.tab, credited = sheet.og ? other(side) : side, x = sheet.orig;
+        const mates = teamList(side).filter((pid) => pid !== sc);
+        body = `<h4><span class="chip-team ${credited}"></span> ${sc ? `${sheet.og ? 'Own goal by' : 'Goal:'} ${esc(pname(sc).toUpperCase())}` : sheet.og ? 'Own goal by…' : 'Goal'}${hasClock() ? ` · ${sheet.minute}'` : ''}<span class="spacer"></span><button class="gx" id="cancel" aria-label="Close">✕</button></h4>
+          <div class="gs-l">${sheet.og ? 'Own goal by' : 'Scorer'} <button class="gs-team" id="gtab" title="Pick from the other team">${esc(tname(side))}${sheet.og ? ` player · counts for ${esc(tname(credited))}` : ''} ⇄</button></div>
+          <div class="gs-grid">${teamList(side).map((pid) => `<button class="gs-p ${side}${pid === sc ? ' on' : ''}" data-es="${pid}">${name(pid)}</button>`).join('')}</div>
+          ${sheet.og ? '' : `<div class="gs-l">Assist</div>
+          <div class="gs-grid"><button class="gs-p none${sheet.assist == null ? ' on' : ''}" data-ea="">No assist</button>${mates.map((pid) => `<button class="gs-p${sheet.assist === pid ? ' on' : ''}" data-ea="${pid}">${name(pid)}</button>`).join('')}</div>`}
+          <div class="gs-row"><button class="ogtog${sheet.og ? ' on' : ''}" id="ogt" aria-pressed="${sheet.og}"><span class="box"></span>Own goal</button>
+            ${hasClock() ? stepper('gmin', sheet.minute, true) : ''}</div>
+          <div class="gs-note" id="gnote">${hasClock() ? atNote() : 'No match clock: set the kick-off time to change minutes.'}</div>
+          <div class="gs-foot"><button class="btn danger" id="gdel">🗑 Delete</button><button class="btn ghost" id="cancel2">Cancel</button><button class="btn primary" id="gsave"${sc ? '' : ' disabled'}>✓ Save</button></div>`;
+      }
+      sheetHtml = `<div class="sheet-bg"></div><div class="sheet${sheet.mode === 'add' ? '' : ' gsheet'}">${body}</div>`;
     }
+    const undoHtml = undo ? `<div class="undotoast" role="status"><div class="ut"><span class="msg">⚽ ${esc(undo.text)}<small>${esc(undo.sub || '')}</small></span><button class="btn" id="undo">Undo</button></div>
+      <div class="bar"><i style="animation-delay:-${((Date.now() - undo.at) / 1000).toFixed(2)}s"></i></div></div>` : '';
+    const clk = ended ? `FULL TIME${matchLength(m) ? ` · ${matchLength(m)}'` : ''}`
+      : stale() ? 'REOPENED · fix the goals, then press Full time'
+      : m.clock_started ? `${liveMin()}'${edit ? ' · tap the scorer' : ''}` : edit ? 'Tap a scorer to record a goal' : '';
+    const sheetScroll = $('.sheet', v)?.scrollTop || 0;
 
     v.innerHTML = `
     <div class="live">
-      <div class="panel-h" style="background:${ended ? 'var(--gr)' : 'var(--re)'};color:${ended ? '#000' : '#fff'}">${ended ? 'Full time' : m.clock_started ? '<span class="flash">●</span> Live' : 'Ready'}
+      <div class="panel-h ${ended ? 'k-gr' : 'k-re'}">${ended ? 'Full time' : m.clock_started ? '<span class="flash">●</span> Live' : 'Ready'}
         <span class="spacer"></span><span class="sub">${fmtShort(m.starts_at)}</span></div>
       <div class="sb"><div class="t ta">${esc(m.team_a_name)}</div><div class="s">${m.score_a ?? 0}-${m.score_b ?? 0}</div><div class="t tb">${esc(m.team_b_name)}</div></div>
-      ${!m.clock_started && (!ended || S.me.is_admin) ? `<div class="kobox">
+      ${!m.clock_started && edit ? `<div class="kobox">
         <button class="btn primary ko-btn ${ended ? '' : 'flash-bg'}" id="ko">▶ ${m.goals.length || ended ? 'Set kick-off time' : 'Kick off'}</button>
         <div class="dim">${m.goals.length || ended ? 'The clock wasn\'t started — goalkeepers only earn clean-minute points once you set when the game began.' : 'Press when the game starts. It runs the match clock and the goalkeepers\' clean-minute points.'}</div></div>` : ''}
-      <div class="clk">${ended ? `FULL TIME${m.ended_at && m.kicked_off_at ? ` · ${Math.round((Date.parse(m.ended_at) - Date.parse(m.kicked_off_at)) / 60000)}'` : ''}` : m.clock_started ? `${elapsed}' · tap the scorer` : 'Tap a scorer to record a goal'}</div>
+      <div class="clk">${clk}</div>
+      ${edit ? '<div class="ls-ogtop"><button class="btn" id="ogtop">Own goal…</button></div>' : ''}
+      ${!edit && ended ? '<div class="ls-ro">Only admins can change a finished match.</div>' : ''}
       <div class="cols">${col('A')}${col('B')}</div>
-      ${m.goals.length ? `<div class="panel-h" style="margin-top:12px">Goals<span class="spacer"></span><span class="sub">tap to fix assist · ✕ to undo</span></div><div class="feed">${feed}</div>` : ''}
-      <div class="btn-row" style="margin-top:14px;justify-content:space-between">
+      ${m.goals.length ? `<div class="panel-h" style="margin-top:12px">Goals<span class="spacer"></span><span class="sub">${edit ? 'tap a goal to change it' : ''}</span></div><div class="feed">${feed}</div>` : ''}
+      <div class="btn-row ls-foot" style="margin-top:14px;justify-content:space-between">
         <a class="btn ghost" href="#/tactics/${m.id}">‹ Teams</a>
-        ${S.me.is_admin && m.status === 'upcoming' && (m.clock_started || m.goals.length) ? '<button class="btn sm danger" id="resetlive">Reset kick-off</button>' : ''}
-        ${!ended ? `<button class="btn primary" id="ft">Full time</button>` : S.me.is_admin && m.kicked_off_at ? '<button class="btn sm" id="ftfix">Change full-time</button>' : ''}
+        ${S.me.is_admin && m.status === 'upcoming' && (m.clock_started || m.goals.length) ? '<button class="btn danger" id="resetlive">Reset kick-off</button>' : ''}
+        ${!ended ? (edit && !ftLocked() ? '<button class="btn primary" id="ft">Full time</button>' : '')
+          : S.me.is_admin ? `${m.kicked_off_at ? '<button class="btn" id="ftfix">Change full-time</button>' : ''}<button class="btn danger" id="reopen">Reopen match</button>` : ''}
       </div>
-    </div>${sheetHtml}`;
+      ${!ended && edit && ftLocked() ? '<p class="dim ls-ftnote">Full time can be pressed from 30\' (admins any time)</p>' : ''}
+    </div>${sheetHtml}${undoHtml}`;
+    if (sheetScroll) { const sh = $('.sheet', v); if (sh) sh.scrollTop = sheetScroll; }
 
-    $$('[data-scorer]', v).forEach((b) => (b.onclick = () => { sheet = { scorer: Number(b.dataset.scorer), team: b.dataset.team }; draw(); }));
+    const closeSheet = () => { sheet = null; draw(); };
+    $$('[data-scorer]', v).forEach((b) => (b.onclick = () => { sheet = { mode: 'add', scorer: Number(b.dataset.scorer), team: b.dataset.team, when: defaultWhen() }; draw(); }));
+    const ogTop = $('#ogtop', v); if (ogTop) ogTop.onclick = () => { sheet = { mode: 'og', when: defaultWhen() }; draw(); };
     $$('[data-del]', v).forEach((b) => (b.onclick = async (e) => {
       e.stopPropagation();
       const x = m.goals.find((q) => q.id === Number(b.dataset.del));
-      if (!confirm(`Remove goal by ${pname(x?.scorer_id)}?`)) return;
-      try { m = (await api('DELETE', `/api/matches/${m.id}/goals/${b.dataset.del}`)).match; toast('Goal removed'); draw(); } catch (err) { fail(err); }
+      if (busy || !confirm(`Remove goal by ${pname(x?.scorer_id)}?`)) return;
+      busy = true;
+      try { m = (await api('DELETE', `/api/matches/${m.id}/goals/${b.dataset.del}`)).match; toast('Goal removed'); draw(); } catch (err) { await goalErr(err); } finally { busy = false; }
     }));
     $$('[data-goal]', v).forEach((row) => (row.onclick = () => {
       const x = m.goals.find((q) => q.id === Number(row.dataset.goal));
-      if (!x || x.own_goal) return;
-      sheet = { scorer: x.scorer_id, team: x.team, goalId: x.id }; draw();
+      if (!x) return;
+      sheet = { mode: 'edit', orig: x, scorer: x.scorer_id, assist: x.assist_id ?? null, og: !!x.own_goal, minute: clampMin(gMin(x) || 1), tab: lineTeam(x.scorer_id) || (x.own_goal ? other(x.team) : x.team) };
+      draw();
     }));
-    $$('[data-assist]', v).forEach((b) => (b.onclick = async () => {
-      if (busy) return; busy = true;
+    // "When?" row (late entry) and minute steppers
+    $$('[data-wago]', v).forEach((b) => (b.onclick = () => { sheet.when = { ago: Number(b.dataset.wago) }; draw(); }));
+    const setMin = (key, n) => { if (key === 'wmin') sheet.when = { minute: n }; else sheet.minute = n; };
+    $$('[data-step]', v).forEach((b) => (b.onclick = () => {
+      const k = b.dataset.step, want = (Number($('#' + k, v).value) || 1) + Number(b.dataset.d);
+      if (want > maxMin()) toast(maxMsg(), true);
+      setMin(k, clampMin(want)); draw();
+    }));
+    $$('.minstep input', v).forEach((inp) => {
+      // typing updates the state without redrawing (so a tap on Save / a name right after still lands)
+      inp.oninput = () => {
+        const n = Number(inp.value);
+        if (n > maxMin()) toast(maxMsg(), true);
+        if (n >= 1) setMin(inp.id, clampMin(n));
+        if (inp.id === 'wmin') { $$('[data-wago]', v).forEach((b) => b.classList.remove('on')); inp.parentNode.classList.add('on'); }
+        else { const nt = $('#gnote', v); if (nt && hasClock()) nt.textContent = atNote(); }
+      };
+      inp.onchange = () => { const n = clampMin(Number(inp.value)); inp.value = n; setMin(inp.id, n); if (inp.id === 'gmin') { const nt = $('#gnote', v); if (nt && hasClock()) nt.textContent = atNote(); } };
+      inp.onfocus = () => inp.select();
+    });
+    // record: scorer → assist (2 taps); own goal from the assist sheet or the OWN GOAL picker
+    $$('[data-assist]', v).forEach((b) => (b.onclick = () => {
       const assist = b.dataset.assist ? Number(b.dataset.assist) : null;
-      try {
-        if (sheet.goalId != null) m = (await api('PUT', `/api/matches/${m.id}/goals/${sheet.goalId}`, { assist_id: assist })).match;
-        else { m = (await api('POST', `/api/matches/${m.id}/goals`, { scorer_id: sheet.scorer, assist_id: assist })).match; toast(`GOAL! ${pname(sheet.scorer)}`); }
-        sheet = null; draw();
-      } catch (err) { fail(err); } finally { busy = false; }
+      record({ scorer_id: sheet.scorer, assist_id: assist }, `GOAL! ${pname(sheet.scorer)}${assist ? ` (assist ${pname(assist)})` : ''}`);
     }));
     const og = $('#og', v);
-    if (og) og.onclick = async () => {
-      if (busy) return; busy = true;
-      try { m = (await api('POST', `/api/matches/${m.id}/goals`, { scorer_id: sheet.scorer, own_goal: true })).match; toast('Own goal'); sheet = null; draw(); }
-      catch (err) { fail(err); } finally { busy = false; }
+    if (og) og.onclick = () => record({ scorer_id: sheet.scorer, own_goal: true }, `OWN GOAL by ${pname(sheet.scorer)}`);
+    $$('[data-ogby]', v).forEach((b) => (b.onclick = () => { const pid = Number(b.dataset.ogby); record({ scorer_id: pid, own_goal: true }, `OWN GOAL by ${pname(pid)}`); }));
+    // edit sheet
+    // switching side / own goal: back at the original state → original scorer + assist, otherwise pick again
+    const reside = () => {
+      const x = sheet.orig, same = sheet.og === !!x.own_goal && sheet.tab === lineTeam(x.scorer_id);
+      sheet.scorer = same ? x.scorer_id : null; sheet.assist = same ? x.assist_id ?? null : null;
+      draw();
     };
-    const cancel = $('#cancel', v); if (cancel) cancel.onclick = () => { sheet = null; draw(); };
-    const bg = $('.sheet-bg', v); if (bg) bg.onclick = () => { sheet = null; draw(); };
+    const gtab = $('#gtab', v); if (gtab) gtab.onclick = () => { sheet.tab = other(sheet.tab); reside(); };
+    $$('[data-es]', v).forEach((b) => (b.onclick = () => {
+      const pid = Number(b.dataset.es); sheet.scorer = pid;
+      if (sheet.assist != null && (sheet.assist === pid || lineTeam(sheet.assist) !== lineTeam(pid))) sheet.assist = null;
+      draw();
+    }));
+    $$('[data-ea]', v).forEach((b) => (b.onclick = () => { sheet.assist = b.dataset.ea ? Number(b.dataset.ea) : null; draw(); }));
+    // own goal keeps the team the goal counts for: the list switches to the other side
+    const ogt = $('#ogt', v); if (ogt) ogt.onclick = () => { sheet.og = !sheet.og; sheet.tab = other(sheet.tab); reside(); };
+    const gsave = $('#gsave', v);
+    if (gsave) gsave.onclick = async () => {
+      if (busy) return;
+      if (!sheet.scorer) return toast('Pick who scored', true);
+      const x = sheet.orig, body = {};
+      if (sheet.scorer !== x.scorer_id) body.scorer_id = sheet.scorer;
+      if (sheet.og !== !!x.own_goal) body.own_goal = sheet.og;
+      const assist = sheet.og ? null : sheet.assist;
+      if (assist !== (x.assist_id ?? null)) body.assist_id = assist;
+      if (hasClock() && sheet.minute !== gMin(x)) body.minute = sheet.minute;
+      if (!Object.keys(body).length) return closeSheet();
+      busy = true;
+      try { m = (await api('PUT', `/api/matches/${m.id}/goals/${x.id}`, body)).match; sheet = null; toast('Goal saved'); draw(); }
+      catch (err) { await goalErr(err); } finally { busy = false; }
+    };
+    const gdel = $('#gdel', v);
+    if (gdel) gdel.onclick = async () => {
+      const x = sheet.orig;
+      if (busy || !confirm(`Delete this goal?\n\n${goalTime(m, x).label} ${pname(x.scorer_id)}${x.own_goal ? ' (own goal)' : ''}`)) return;
+      busy = true;
+      try { m = (await api('DELETE', `/api/matches/${m.id}/goals/${x.id}`)).match; sheet = null; toast('Goal deleted'); draw(); }
+      catch (err) { await goalErr(err); } finally { busy = false; }
+    };
+    $$('#cancel, #cancel2', v).forEach((b) => (b.onclick = closeSheet));
+    const bg = $('.sheet-bg', v); if (bg) bg.onclick = closeSheet;
+    // undo the goal just recorded (no confirm)
+    const ub = $('#undo', v);
+    if (ub) ub.onclick = async () => {
+      if (busy || !undo) return; busy = true;
+      const gid = undo.gid; clearTimeout(undoT); undo = null;
+      try { m = (await api('DELETE', `/api/matches/${m.id}/goals/${gid}`)).match; toast('Goal undone'); } catch (err) { fail(err); await reload(); }
+      finally { busy = false; draw(); }
+    };
+    const reopen = $('#reopen', v);
+    if (reopen) reopen.onclick = async () => {
+      if (!confirm('Reopen this match?\n\nIt goes back to live so you can fix it here. Goals, votes and ratings are kept.\nPress Full time again when you are done (you can pick the real end time).')) return;
+      try { m = (await api('POST', `/api/matches/${m.id}/reopen`)).match; toast('Match reopened'); draw(); } catch (err) { fail(err); }
+    };
     const ko = $('#ko', v);
     if (ko) ko.onclick = () => {
       const late = m.goals.length || m.status === 'played';
@@ -689,7 +1150,7 @@ async function viewLive(id) {
       const ok = (t) => !ko || t > ko;
       const d = fixing && m.ended_at ? dt(m.ended_at) : new Date(ko ? Math.min(Date.now(), ko + 60 * 60e3) : Date.now()), p2 = (n) => String(n).padStart(2, '0');
       modal(fixing ? 'When did the game end?' : `End the match at ${m.score_a ?? 0}-${m.score_b ?? 0}?`, `
-        ${fixing ? '' : `<p>The clock says <span class="y">${elapsed}'</span>. If you forgot to press Full time, pick when the game really ended.</p>
+        ${fixing ? '' : stale() ? '<p>Pick when the game really ended.</p>' : `<p>The clock says <span class="y">${liveMin()}'</span>. If you forgot to press Full time, pick when the game really ended.</p>
         <div class="grid2b">${[0, 10, 15, 20, 30, 45, 60].filter((x) => ok(Date.now() - x * 60e3))
           .map((x) => `<button class="btn${x ? '' : ' primary'}" data-ftago="${x}">${x ? x + ' min ago' : 'Just now'}</button>`).join('')}</div>
         <div class="c" style="margin:12px 0 4px">OR EXACT TIME</div>`}
@@ -723,8 +1184,11 @@ async function viewLive(id) {
     if (document.hidden || sheet || busy) return;
     try {
       const fresh = (await api('GET', `/api/matches/${id}`)).match;
-      if (JSON.stringify(fresh.goals) !== JSON.stringify(m.goals) || fresh.status !== m.status || fresh.kicked_off_at !== m.kicked_off_at) { m = fresh; draw(); }
-      else { const c = $('.clk', v); if (c && m.kicked_off_at && m.status !== 'played') c.textContent = `${Math.floor((Date.now() - new Date(m.kicked_off_at)) / 60000)}' · tap the scorer`; }
+      if (sheet || busy) return; // the user opened a sheet / saved while we were fetching
+      const key = (x) => JSON.stringify([x.goals, x.status, x.kicked_off_at, x.ended_at, !!x.clock_started, x.score_a, x.score_b, x.can_edit_goals]);
+      if (key(fresh) !== key(m)) { m = fresh; draw(); }
+      else if (!$('#ft', v) && canEdit() && m.status !== 'played' && !ftLocked()) draw();   // 30' reached: show Full time
+      else { const c = $('.clk', v); if (c && m.clock_started && m.status !== 'played' && !stale()) c.textContent = `${liveMin()}'${canEdit() ? ' · tap the scorer' : ''}`; }
     } catch {}
   }, 4000);
 }
@@ -790,6 +1254,24 @@ function newsShare(n) {
 // ---------- what's new in the app (P190) ----------
 // Newest first. `en` is shown on the page, `sr` goes into the WhatsApp message (Serbian latin, no diacritics).
 const UPDATES = [
+  { date: '2026-12-10', title: 'New home page', en: [
+    'The Match page is tidier: the next match card on top with big IN / OUT / WATCH buttons, then your to-do, the last result, the latest news and the squad.',
+    'Tapping the button you already chose does nothing now. Changed your mind completely? Use "clear my reply" under the buttons.',
+    'The squad shows who is IN in two columns; tap Waiting, Watching, Out or No reply to open the list. While a game is on, the live score is at the top.',
+  ], sr: [
+    'Strana Match je preglednija: gore kartica sledece utakmice sa velikim dugmicima IN / OUT / WATCH, pa vasi zadaci, poslednji rezultat, najnovija vest i ekipa.',
+    'Klik na dugme koje ste vec izabrali vise nista ne menja. Ako hocete da ponistite odgovor, kliknite "clear my reply" ispod dugmica.',
+    'Ekipa prikazuje ko je IN u dve kolone; kliknite Waiting, Watching, Out ili No reply da otvorite listu. Dok traje utakmica, live rezultat je na vrhu.',
+  ] },
+  { date: '2026-12-10', title: 'Fix goals after the game', en: [
+    'Tap any goal on the live score to change the scorer, assist, own goal or minute, or to delete it.',
+    'New OWN GOAL button on the live score, and an UNDO bar for 6 seconds after every goal.',
+    'Forgot to record a goal? Pick when it happened: now, 1 or 5 min ago, or the exact minute. Admins can fix the goals of finished matches too.',
+  ], sr: [
+    'Kliknite na bilo koji gol na live score strani da promenite strelca, asistenciju, autogol ili minut, ili da ga obrisete.',
+    'Novo dugme OWN GOAL (autogol) i UNDO traka 6 sekundi posle svakog gola.',
+    'Zaboravili ste da upisete gol? Izaberite kad je pao: sada, pre 1 ili 5 min, ili tacan minut. Admini mogu da isprave golove i posle utakmice.',
+  ] },
   { date: '2026-12-06', title: 'Polls: where do we go for dinner?', en: [
     'New page P320 (🍽 Poll, in the News page). Suggest a restaurant and vote where we go. One vote each; tap again to change or take it back until the poll closes.',
     'Everyone sees who voted for what. At closing time the winner goes in the news; admins can share the result to WhatsApp.',
@@ -946,12 +1428,11 @@ function pollForm(p, done) {
       <div class="err" id="plerr"></div>
       <div class="btn-row" style="justify-content:flex-end"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">${isNew ? 'Start poll' : p.status === 'open' ? 'Save' : 'Reopen'}</button></div>
     </form>`, (root, close) => {
-    $('#plf', root).onsubmit = async (e) => {
-      e.preventDefault();
+    busySubmit($('#plf', root), async (e) => {
       const body = { title: e.target.title.value, closes_at: e.target.closes_at.value };
       try { const r = isNew ? await api('POST', '/api/polls', body) : await api('PUT', `/api/polls/${p.id}`, body); close(); toast(isNew ? 'Poll started' : 'Poll saved'); done(r.poll); }
       catch (err) { $('#plerr', root).textContent = err.message; }
-    };
+    });
   });
 }
 function pollOptionForm(p, done) {
@@ -965,12 +1446,11 @@ function pollOptionForm(p, done) {
       <div class="err" id="poerr"></div>
       <div class="btn-row" style="justify-content:flex-end"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">Add</button></div>
     </form>`, (root, close) => {
-    $('#pof', root).onsubmit = async (e) => {
-      e.preventDefault();
+    busySubmit($('#pof', root), async (e) => {
       const f = e.target;
       try { const r = await api('POST', `/api/polls/${p.id}/options`, { name: f.name.value, place: f.place.value, link: f.link.value, note: f.note.value, vote: f.vote.checked }); close(); toast('Added'); done(r.poll); }
       catch (err) { $('#poerr', root).textContent = err.message; }
-    };
+    });
   });
 }
 async function viewPoll() {
@@ -981,7 +1461,8 @@ async function viewPoll() {
     if (!p) {
       v.innerHTML = `<div class="panel"><div class="panel-h">Poll</div><div class="empty-state"><div class="ico">NO POLL</div>
         <p>${admin ? 'Start one, e.g. where we go for dinner.' : 'Nothing to vote on right now.'}</p>
-        ${admin ? '<button class="btn primary" id="plnew">+ Start a poll</button>' : ''}</div></div>`;
+        ${admin ? '<button class="btn primary" id="plnew">+ Start a poll</button>' : ''}</div></div>
+        <div class="btn-row backrow"><a class="btn ghost" href="#/news">‹ News</a></div>`;
       const nb = $('#plnew', v); if (nb) nb.onclick = () => pollForm(null, (np) => { p = np; draw(); });
       return;
     }
@@ -1016,12 +1497,14 @@ async function viewPoll() {
           ${admin && !open ? '<button class="btn sm ghost" id="preopen">Reopen</button><button class="btn sm ghost" id="pnew">+ New poll</button>' : ''}
         </div>
         ${open && left > 0 ? `<p class="tip">${left} haven't voted yet</p>` : ''}
-      </div></div>`;
+      </div></div>
+      <div class="btn-row backrow"><a class="btn ghost" href="#/news">‹ News</a></div>`;
     const upd = (np) => { p = np; draw(); };
     if (open) $$('.opt[data-o]', v).forEach((el) => (el.onclick = async (e) => {
       if (e.target.closest('[data-stop]')) return;
       const id = Number(el.dataset.o);
-      try { upd((await api('POST', `/api/polls/${p.id}/vote`, { option_id: id === p.my_vote ? null : id })).poll); toast(id === p.my_vote ? 'Vote taken back' : 'Voted'); } catch (err) { fail(err); }
+      const takeBack = id === p.my_vote;   // decide before the redraw replaces p
+      try { upd((await api('POST', `/api/polls/${p.id}/vote`, { option_id: takeBack ? null : id })).poll); toast(takeBack ? 'Vote taken back' : 'Voted'); } catch (err) { fail(err); }
     }));
     $$('[data-del]', v).forEach((b) => (b.onclick = async () => {
       const o = p.options.find((x) => x.id === Number(b.dataset.del));
@@ -1050,7 +1533,7 @@ function viewEmail() {
   const v = mount('news');
   const draw = () => {
     const e = S.me.email || '';
-    v.innerHTML = `<div class="panel"><div class="panel-h" style="background:var(--cy);color:#000">📧 Your email<span class="spacer"></span><a class="btn sm" href="#/match">‹ Back</a></div>
+    v.innerHTML = `<div class="panel"><div class="panel-h">📧 Your email<span class="spacer"></span><a class="btn sm" href="#/match">‹ Back</a></div>
       <div class="panel-b">
         <p>We put the match videos on YouTube and share them privately. Add the email of your <span class="y">Google account (Gmail)</span> so you can watch them.</p>
         <form id="emf" class="btn-row"><input type="email" name="email" value="${esc(e)}" placeholder="name@gmail.com" autocomplete="email" maxlength="200" style="max-width:340px" required>
@@ -1095,12 +1578,12 @@ function newsForm(n, done) {
       <div class="err" id="nerr"></div>
       <div class="btn-row" style="justify-content:flex-end"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">${n.id ? 'Save' : 'Publish'}</button></div>
     </form>`, (root, close) => {
-    $('#nf', root).onsubmit = async (e) => {
-      e.preventDefault(); const f = e.target;
+    busySubmit($('#nf', root), async (e) => {
+      const f = e.target;
       const body = { title: f.title.value, body: f.body.value, pinned: f.pinned.checked };
       try { n.id ? await api('PUT', `/api/news/${n.id}`, body) : await api('POST', '/api/news', body); close(); toast(n.id ? 'Saved' : 'Published'); done(); }
       catch (err) { $('#nerr', root).textContent = err.message; }
-    };
+    });
   });
 }
 function bindNews(root, reload) {
@@ -1116,7 +1599,8 @@ async function viewNews() {
   const seenBefore = newsSeen();
   const draw = () => {
     v.innerHTML = `<div class="panel"><div class="panel-h">News<span class="spacer"></span><a class="btn sm" href="#/poll">🍽 Poll</a> <a class="btn sm" href="#/updates">What's new in the app ›</a> ${S.me.is_admin ? '<button class="btn sm primary" id="newpost">+ Announcement</button>' : ''}</div>
-      <div class="panel-b">${S.news.map((n) => newsItem(n, true)).join('') || '<div class="empty-state"><div class="ico">NO NEWS</div><p>Nothing announced yet.</p></div>'}</div></div>`;
+      <div class="panel-b">${S.news.map((n) => newsItem(n, true)).join('') || '<div class="empty-state"><div class="ico">NO NEWS</div><p>Nothing announced yet.</p></div>'}</div></div>
+      <div class="btn-row backrow"><a class="btn ghost" href="#/match">‹ Match</a></div>`;
     const np = $('#newpost', v);
     if (np) np.onclick = () => newsForm(null, reload);
     bindNews(v, reload);
@@ -1148,9 +1632,15 @@ async function guestForm(m, done) {
       <div class="err" id="gerr"></div>
       <div class="btn-row" style="justify-content:flex-end"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">Add guest</button></div>
     </form>`, (root, close) => {
+    let busy = false;
     const add = async (body) => {
+      if (busy) return;
+      busy = true;
+      const btns = $$('button.primary,[data-g]', root);
+      btns.forEach((b) => (b.disabled = true));
       try { const r = await api('POST', `/api/matches/${m.id}/guests`, body); close(); toast('Guest added'); done(r.match); }
       catch (err) { $('#gerr', root).textContent = err.message; }
+      finally { busy = false; btns.forEach((b) => (b.disabled = false)); }
     };
     $$('[data-g]', root).forEach((b) => (b.onclick = () => add({ guest_id: Number(b.dataset.g) })));
     $('#gf', root).onsubmit = (e) => { e.preventDefault(); const f = e.target; add({ name: f.name.value, position: f.position.value, rating: Number(f.rating.value) }); };
@@ -1184,12 +1674,15 @@ function bindPhoto(root, m, done) {
   const inp = $('#photoin', root);
   if (inp) inp.onchange = async () => {
     const f = inp.files && inp.files[0];
-    if (!f) return;
+    if (!f || bindPhoto.busy) return;   // busy: a second pick while uploading is ignored
+    const lbl = inp.closest('label'), txt = lbl && lbl.firstChild, old = txt && txt.textContent;
+    const busy = (on) => { bindPhoto.busy = on; inp.disabled = on; if (lbl) lbl.classList.toggle('busy', on); if (txt) txt.textContent = on ? 'Uploading… ' : old; };
+    busy(true);
     try {
       toast('Uploading photo…');
       const r = await api('POST', `/api/matches/${m.id}/photo`, { data: await shrinkPhoto(f) });
-      toast('Photo added'); done(r.match);
-    } catch (err) { fail(err); }
+      busy(false); toast('Photo added'); done(r.match);
+    } catch (err) { busy(false); inp.value = ''; fail(err); }
   };
   const rm = $('#photorm', root);
   if (rm) rm.onclick = async () => {
@@ -1205,12 +1698,24 @@ function photoText(m) {
 }
 // on phones: share the picture itself (WhatsApp shows it as a photo); elsewhere: a WhatsApp message with the link
 async function sharePhoto(m) {
+  const wa = `https://wa.me/?text=${encodeURIComponent(photoText(m))}`;
+  let canFiles = false;
+  try { canFiles = !!(navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.jpg', { type: 'image/jpeg' })] })); } catch {}
+  if (!canFiles) return openWa(wa);   // no file sharing here: open WhatsApp right away, still inside the tap
   try {
     const blob = await (await fetch(photoUrl(m.photo))).blob();
     const file = new File([blob], `fudbal-${m.starts_at.slice(0, 10)}.jpg`, { type: 'image/jpeg' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) return await navigator.share({ files: [file], text: photoText(m).replace(/\*/g, '') });
+    if (navigator.canShare({ files: [file] })) return await navigator.share({ files: [file], text: photoText(m).replace(/\*/g, '') });
   } catch (e) { if (e && e.name === 'AbortError') return; }
-  window.open(`https://wa.me/?text=${encodeURIComponent(photoText(m))}`, '_blank');
+  openWa(wa);   // after an await: a pop-up may be blocked, openWa then opens it in this tab
+}
+// Open a wa.me link. iOS Safari blocks window.open after an await (no longer "inside the tap"):
+// pass a window opened synchronously in the tap handler, or we fall back to opening it in this tab.
+function openWa(url, win) {
+  if (win && !win.closed) { win.location.href = url; return win; }
+  const w = window.open(url, '_blank');
+  if (!w) location.href = url;
+  return w;
 }
 
 // ---------- match video (YouTube) ----------
@@ -1219,7 +1724,7 @@ function videoPanel(m) {
   if (!m.video_url) return `<div class="panel"><div class="panel-h">🎥 Match video</div><div class="panel-b">
     <p class="muted">Uploaded the video to YouTube? Add the link: everyone gets it in the news, and you can send it on WhatsApp.</p>
     <button class="btn primary" id="videdit">+ Add YouTube link</button></div></div>`;
-  return `<div class="panel"><div class="panel-h" style="background:var(--re);color:#fff">🎥 Match video<span class="spacer"></span>
+  return `<div class="panel"><div class="panel-h">🎥 Match video<span class="spacer"></span>
       ${S.me.is_admin ? '<button class="btn sm" id="vidshare">WhatsApp</button> <button class="btn sm" id="videdit">Change</button>' : ''}</div>
     <div class="panel-b"><a class="btn primary vidbtn" href="${esc(m.video_url)}" target="_blank" rel="noopener">▶ WATCH ON YOUTUBE</a>
     <p class="dim" style="font-size:17px;margin:8px 0 0">Can't open it? The video is private: add the email of your Google account on <a class="c" href="#/email">P180</a>${S.me.email ? '' : ' <span class="y">(you haven\'t yet)</span>'}.</p></div></div>`;
@@ -1228,7 +1733,7 @@ function videoText(m, url) {
   const line = m.score_a != null ? `${m.team_a_name} ${m.score_a}-${m.score_b} ${m.team_b_name}` : `${m.team_a_name} vs ${m.team_b_name}`;
   return `📺 *FUDBAL TEXT*\n🎥 *SNIMAK UTAKMICE* (${fmtShort(m.starts_at)})\n${line}\n\n▶ ${url}\n\nNe mozete da otvorite? Upisite email od Google naloga u aplikaciji: ${location.origin}/#/email`;
 }
-const shareVideo = (m) => window.open(`https://wa.me/?text=${encodeURIComponent(videoText(m, m.video_url))}`, '_blank');
+const shareVideo = (m) => openWa(`https://wa.me/?text=${encodeURIComponent(videoText(m, m.video_url))}`);
 function videoForm(m, done) {
   modal(m.video_url ? 'Change the video link' : 'Add the match video', `
     <form id="vf">
@@ -1242,7 +1747,10 @@ function videoForm(m, done) {
         const first = !m.video_url;
         const r = await api('POST', `/api/matches/${m.id}/video`, { url: e.target.url.value });
         close(); toast('Video link saved'); done(r.match);
-        if (first && confirm('Send the video link on WhatsApp now?')) shareVideo(r.match);
+        // a confirm() after the await would lose the tap, so WhatsApp gets its own button (fresh tap)
+        if (first) modal('Video link saved', `<p style="margin-top:0">Send the video link on WhatsApp now?</p>
+          <div class="btn-row" style="justify-content:flex-end"><button class="btn ghost" data-close>Not now</button><button class="btn primary" id="vwa">💬 WhatsApp</button></div>`,
+        (rootW, closeW) => { $('#vwa', rootW).onclick = () => { shareVideo(r.match); closeW(); }; });
       } catch (err) { fail(err); }
     };
     const rm = $('#vrm', root);
@@ -1253,13 +1761,15 @@ function videoForm(m, done) {
   });
 }
 
+// WhatsApp report (Serbian latin, no diacritics, like videoText/pollText)
 function shareReport(m) {
   const d = dt(m.starts_at);
+  const DANI = ['NED', 'PON', 'UTO', 'SRE', 'CET', 'PET', 'SUB'], MESECI = ['JAN', 'FEB', 'MAR', 'APR', 'MAJ', 'JUN', 'JUL', 'AVG', 'SEP', 'OKT', 'NOV', 'DEC'];
   const scorers = (team) => {
     const c = {}; const order = [];
     for (const x of m.goals.filter((x) => x.team === team)) {
       const k = (x.own_goal ? 'og' : '') + x.scorer_id;
-      if (!c[k]) { c[k] = { times: [], name: pname(x.scorer_id) + (x.own_goal ? ' (OG)' : '') }; order.push(c[k]); }
+      if (!c[k]) { c[k] = { times: [], name: pname(x.scorer_id) + (x.own_goal ? ' (autogol)' : '') }; order.push(c[k]); }
       const t = goalTime(m, x); if (t.minute) c[k].times.push(t.label);
     }
     return order.map((s) => s.name + (s.times.length ? ' ' + s.times.join(', ') : '')).join(' · ');
@@ -1268,20 +1778,22 @@ function shareReport(m) {
   const A = m.team_a_name.toUpperCase(), B = m.team_b_name.toUpperCase();
   const lines = [
     '```',
-    `P304 FUDBAL TEXT  ${DAYS[d.getDay()].toUpperCase()} ${String(d.getDate()).padStart(2, '0')} ${MONTHS[d.getMonth()].toUpperCase()}`,
+    `P304 FUDBAL TEXT  ${DANI[d.getDay()]} ${String(d.getDate()).padStart(2, '0')} ${MESECI[d.getMonth()]}`,
     '================================',
     `${pad(A, 12)} ${String(m.score_a ?? 0).padStart(2)} - ${String(m.score_b ?? 0).padEnd(2)} ${B.slice(0, 12)}`,
-    '                  FULL TIME',
+    `                  KRAJ${matchLength(m) ? ` (${matchLength(m)}')` : ''}`,
     '```',
   ];
   const sa = scorers('A'), sb = scorers('B');
+  if (sa || sb) lines.push('⚽ *Golovi*');
   if (sa) lines.push(`⚪ ${sa}`);
   if (sb) lines.push(`🔴 ${sb}`);
+  if (!m.goals.length) lines.push('Golovi nisu upisivani uzivo.');
   const mo = m.motm;
-  if (mo && !mo.open && mo.winners.length) lines.push(`⭐ MOTM: ${mo.winners.map((w) => S.pmap[w]?.name || '?').join(' & ')}`);
-  else if (mo && mo.open) lines.push(`⭐ Man of the match voting is open → ${location.origin}/#/match/${m.id}`);
-  lines.push('', `${location.origin}/#/match/${m.id}`);
-  window.open(`https://wa.me/?text=${encodeURIComponent(lines.join('\n'))}`, '_blank');
+  if (mo && !mo.open && mo.winners.length) lines.push(`⭐ Igrac utakmice: *${mo.winners.map((w) => S.pmap[w]?.name || '?').join(' i ')}*`);
+  else if (mo && mo.open) lines.push(`⭐ Glasanje za igraca utakmice je otvoreno → ${location.origin}/#/match/${m.id}/motm`);
+  lines.push('', `Rezultat i statistika: ${location.origin}/#/match/${m.id}`);
+  openWa(`https://wa.me/?text=${encodeURIComponent(lines.join('\n'))}`);
 }
 
 // ---------- player profile ----------
@@ -1293,7 +1805,7 @@ async function viewProfile(id) {
   const chip = (r) => `<span class="res res-${r}">${r}</span>`;
   const tile = (n, l, cls = '') => `<div class="tile"><div class="n ${cls}">${n}</div><div class="l">${l}</div></div>`;
   v.innerHTML = `
-  <div class="panel"><div class="panel-h">${esc(p.name)}${p.is_guest ? ' <span class="tag guest" style="color:#000">GUEST</span>' : ''}${p.is_spectator ? ' <span class="tag spec">👀 SPECTATOR</span>' : ''}<span class="spacer"></span><span class="sub">${esc(p.position)}</span></div>
+  <div class="panel"><div class="panel-h">${esc(p.name)}${p.is_guest ? ' <span class="tag guest">GUEST</span>' : ''}${p.is_spectator ? ' <span class="tag spec">👀 SPECTATOR</span>' : ''}<span class="spacer"></span><span class="sub">${esc(p.position)}</span></div>
     <div class="panel-b">
       <div class="form-line"><span class="c">FORM</span> ${form.length ? form.map((g) => chip(g.result)).join('') : '<span class="dim">no games yet</span>'}</div>
       <div class="tiles">
@@ -1308,17 +1820,17 @@ async function viewProfile(id) {
         ${h.body ? `<span class="dim">· ${esc(h.body)}</span>` : ''}</div>`).join('')}` : ''}
     </div>
   </div>
-  ${badges.length ? `<div class="panel"><div class="panel-h" style="background:var(--ye);color:#000">Badges<span class="spacer"></span><span class="sub">${badges.filter((b) => b.earned && b.tone !== 'shame').length}/${badges.filter((b) => b.tone !== 'shame').length}</span></div>
+  ${badges.length ? `<div class="panel"><div class="panel-h">Badges<span class="spacer"></span><span class="sub">${badges.filter((b) => b.earned && b.tone !== 'shame').length}/${badges.filter((b) => b.tone !== 'shame').length}</span></div>
     <div class="panel-b badges">${[...badges].sort((x, y) => y.earned - x.earned).map((b) => `<div class="badge ${b.earned ? 'on' : 'off'} ${b.tone}">
       <div class="bi">${b.icon}</div><div class="bn">${esc(b.name)}${b.earned && b.count > 1 ? ` <span class="bx">×${b.count}</span>` : ''}</div>
       <div class="bd">${esc(b.desc)}${!b.earned && b.progress ? ` <span class="bp">(${esc(b.progress)})</span>` : ''}</div></div>`).join('')}</div></div>` : ''}
-  <div class="panel"><div class="panel-h" style="background:var(--gr);color:#000">Partners &amp; rivals</div><div class="panel-b">
+  <div class="panel"><div class="panel-h">Partners &amp; rivals</div><div class="panel-b">
     ${relHtml(best_mates, worst_mate, nemesis, victim)}
     <div class="c" style="margin-top:10px">HEAD-TO-HEAD</div>
     <div class="btn-row"><select id="h2hsel" style="max-width:260px"><option value="">Compare with…</option>${S.players.filter((x) => x.active && x.id !== p.id && !x.is_guest && !x.is_spectator).map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></div>
     <div id="h2hout"></div>
   </div></div>
-  <div class="panel"><div class="panel-h" style="background:var(--re);color:#fff">Recent matches</div>
+  <div class="panel"><div class="panel-h">Recent matches</div>
     <div class="table-wrap"><table class="fm"><tbody>
     ${games.map((g) => `<tr class="click" data-m="${g.match_id}"><td>${chip(g.result)}</td><td>${fmtShort(g.starts_at)}</td>
       <td class="num y">${g.for}-${g.against}</td><td class="hide-sm dim">${esc(g.team_name)}${g.sub ? ' (sub)' : ''}</td>
@@ -1374,7 +1886,7 @@ const waNum = (phone) => {
   else if (d.startsWith('0')) d = (S.cc || '381') + d.slice(1);
   return d;
 };
-const waOpen = (text, phone) => window.open(`https://wa.me/${phone ? waNum(phone) : ''}?text=${encodeURIComponent(text)}`, '_blank');
+const waOpen = (text, phone) => openWa(`https://wa.me/${phone ? waNum(phone) : ''}?text=${encodeURIComponent(text)}`);
 const sentKey = (k) => `fm_sent_${k}`;
 const wasSent = (k) => { try { return !!localStorage.getItem(sentKey(k)); } catch { return false; } };
 const markSent = (k) => { try { localStorage.setItem(sentKey(k), '1'); } catch {} };
@@ -1421,7 +1933,7 @@ function alertsHtml(m) {
   const nr = m.status === 'upcoming' ? noReply(m) : [];
   const nrt = m.status === 'played' && m.ratings?.open ? m.ratings.not_rated.map((id) => S.pmap[id]).filter(Boolean) : [];
   if (!alerts.length && !nr.length && !nrt.length) return '';
-  return `<div class="panel alerts"><div class="panel-h" style="background:var(--gr);color:#000">📣 WhatsApp alerts<span class="spacer"></span><span class="sub">admins only</span></div><div class="panel-b">
+  return `<div class="panel alerts"><div class="panel-h k-ma">📣 WhatsApp alerts<span class="spacer"></span><span class="sub">admins only</span></div><div class="panel-b">
     ${alerts.map((x) => { const sent = wasSent(x.key); return `<div class="alert ${sent ? 'sent' : 'new'}">
       <div class="ah"><span>${x.icon} ${esc(x.title)}</span>${sent ? '<span class="dim">✓ sent</span>' : '<span class="nb flash">NEW</span>'}</div>
       <div class="apre">${esc(x.text)}</div>
@@ -1448,22 +1960,8 @@ function bindAlerts(root, m, rerender) {
   if (nr8) nr8.onclick = () => dmModal(m.ratings.not_rated.map((id) => S.pmap[id]).filter(Boolean), `${m.id}-rdm`,
     (p) => `Hey ${firstName(p.name)}! ⭐ Rate the players from ${fmtShort(m.starts_at)} (${m.team_a_name} ${m.score_a}-${m.score_b} ${m.team_b_name}) — takes a minute, anonymous 👉 ${location.origin}/#/rate/${m.id}`);
   const nb = $('#nudge', root);
-  if (nb) nb.onclick = () => {
-    const list = noReply(m);
-    const draw = (rootM) => {
-      $('#nlist', rootM).innerHTML = list.map((p) => { const k = `${m.id}-dm-${p.id}`; const sent = wasSent(k); return `<div class="nrow">
-        <span class="nm">${esc(p.name)}</span>${p.phone && !String(p.phone).startsWith('guest:') ? `<button class="btn sm ${sent ? 'ghost' : 'primary'}" data-dm="${p.id}">${sent ? '✓ Sent' : '💬 Message'}</button>` : '<span class="dim">no number</span>'}</div>`; }).join('');
-      $$('[data-dm]', rootM).forEach((b) => (b.onclick = () => {
-        const p = S.pmap[b.dataset.dm];
-        waOpen(`Hey ${firstName(p.name)}! ⚽ Football ${when} — ${ins}/${m.capacity} in so far. Are you in? Tap IN or OUT here 👉 ${url}`, p.phone);
-        markSent(`${m.id}-dm-${p.id}`); draw(rootM);
-      }));
-    };
-    modal(`Message ${list.length} player${list.length === 1 ? '' : 's'}`, `
-      <p class="muted" style="margin-top:0">Each button opens a private WhatsApp chat with the message ready — just press send, then come back for the next one.</p>
-      <div id="nlist"></div>
-      <div class="btn-row" style="justify-content:flex-end;margin-top:10px"><button class="btn ghost" data-close>Done</button></div>`, (rootM) => draw(rootM));
-  };
+  if (nb) nb.onclick = () => dmModal(noReply(m), `${m.id}-dm`,
+    (p) => `Hey ${firstName(p.name)}! ⚽ Football ${when} — ${ins}/${m.capacity} in so far. Are you in? Tap IN or OUT here 👉 ${url}`);
 }
 
 function shareMatch(m) {
@@ -1581,17 +2079,17 @@ function renderTactics(v) {
         <div class="bar"><i class="a" style="width:${tot + totB ? (tot / (tot + totB)) * 100 : 50}%"></i><i class="b" style="flex:1"></i></div>
         <span><b>${fmt1(totB)}</b> ${esc(m.team_b_name.toUpperCase())}</span>
       </div>
-      <div class="dim" style="text-align:center;font-size:16px">Strength ${ra.length} v ${rb.length} · difference ${fmt1(Math.abs(tot - totB))}</div>
+      <div class="dim note" style="text-align:center">Strength ${ra.length} v ${rb.length} · difference ${fmt1(Math.abs(tot - totB))}</div>
     </div>
     <div class="side">
       <div class="panel drop-pool" id="pool"><div class="panel-h">Available players<span class="spacer"></span><span class="sub">${pool.filter((a) => !a.placed).length} unassigned</span></div>
-        <div class="table-wrap"><table class="fm"><thead><tr><th></th><th>Name</th><th>Pos</th><th title="In goal or outfield this match">🧤</th><th>Ability</th><th class="num" title="Ability mixed with recent form">Str</th><th>Team</th></tr></thead><tbody>
+        <div class="table-wrap"><table class="fm"><thead><tr><th></th><th>Name</th><th class="hide-sm">Pos</th><th title="In goal or outfield this match">🧤</th><th class="hide-sm">Ability</th><th class="num" title="Ability mixed with recent form">Str</th><th>Team</th></tr></thead><tbody>
         ${pool.map((a) => {
           const tm = teamOf(T, a.player_id);
           return `<tr class="${ed ? 'click' : ''} ${selPid === a.player_id ? 'sel' : ''} ${a.placed && selPid !== a.player_id ? 'placed' : ''}" data-pid="${a.player_id}" ${ed ? 'draggable="true"' : ''}>
             <td>${a.reserve ? '<span class="st res" title="Reserve">RES</span>' : '<span class="st in">IN</span>'}</td>
-            <td class="name">${esc(a.p.name)}</td><td>${posBadge(a.p.position)}</td>
-            <td>${ed ? `<button class="gktog ${inGoal(m, a.player_id) ? 'on' : ''}" data-gk="${a.player_id}" title="Tap to switch: in goal / outfield this match">${inGoal(m, a.player_id) ? '🧤' : '⚽'}</button>` : inGoal(m, a.player_id) ? '🧤' : ''}</td><td>${stars(a.p.rating)}</td>
+            <td class="name">${esc(a.p.name)}</td><td class="hide-sm">${posBadge(a.p.position)}</td>
+            <td>${ed ? `<button class="gktog ${inGoal(m, a.player_id) ? 'on' : ''}" data-gk="${a.player_id}" title="Tap to switch: in goal / outfield this match">${inGoal(m, a.player_id) ? '🧤' : '⚽'}</button>` : inGoal(m, a.player_id) ? '🧤' : ''}</td><td class="hide-sm">${stars(a.p.rating)}</td>
             <td class="num" title="${a.p.form != null && a.p.form_n >= FORM_MIN_GAMES ? `Form ${a.p.form.toFixed(1)} over ${a.p.form_n} games` : 'Not enough ratings yet — ability only'}"><span class="${ablCls(strength(a.p))}">${fmt1(strength(a.p))}</span></td>
             <td>${tm ? `<span class="chip-team ${tm[0]}"></span> ${Number(tm[1]) >= 100 ? '<span class="dim">sub</span>' : ''}` : '<span class="dim">—</span>'}</td></tr>`;
         }).join('') || '<tr><td colspan="7" class="muted">Nobody has signed up yet.</td></tr>'}
@@ -1768,10 +2266,10 @@ async function viewFixtures() {
   const past = S.matches.filter((m) => m.status !== 'upcoming');
   const row = (m) => `<tr class="click" data-id="${m.id}">
     <td>${fmtShort(m.starts_at)} <span class="dim">${fmtTime(m.starts_at)}</span></td>
-    <td class="hide-sm">${esc(m.location)}</td><td>${m.team_size}v${m.team_size}</td>
+    <td class="hide-sm">${esc(m.location)}</td><td class="hide-sm">${m.team_size}v${m.team_size}</td>
     <td>${m.status === 'played' && m.score_a != null ? `<b>${esc(m.team_a_name)} ${m.score_a}–${m.score_b} ${esc(m.team_b_name)}</b>` : m.status === 'upcoming' ? `${m.in_count} in` : ''}</td>
     <td><span class="tag ${m.status}">${m.status}</span></td></tr>`;
-  const table = (list, empty) => `<div class="table-wrap"><table class="fm"><thead><tr><th>Date</th><th class="hide-sm">Venue</th><th>Format</th><th>Result</th><th></th></tr></thead>
+  const table = (list, empty) => `<div class="table-wrap"><table class="fm"><thead><tr><th>Date</th><th class="hide-sm">Venue</th><th class="hide-sm">Format</th><th>Result</th><th></th></tr></thead>
     <tbody>${list.map(row).join('') || `<tr><td colspan="5" class="muted">${empty}</td></tr>`}</tbody></table></div>`;
   v.innerHTML = `
     <div class="panel"><div class="panel-h">Upcoming<span class="spacer"></span>${S.me.is_admin ? '<a class="btn sm primary" href="#/admin/matches/new">+ New match</a>' : ''}</div>${table(up, 'Nothing scheduled.')}</div>
@@ -1814,13 +2312,13 @@ async function viewStats() {
       <tbody>${rows.map((r, i) => `<tr class="${r.id === S.me.id ? 'sel' : ''}"><td class="num dim">${i + 1}</td>${cols.map((c) => c[4](r)).join('')}</tr>`).join('')}
       </tbody></table></div>
       </div>
-      <div class="panel"><div class="panel-h" style="background:var(--cy);color:#000">🔮 Predictor league<span class="spacer"></span><span class="sub">exact +3 · result +1</span></div>
+      <div class="panel"><div class="panel-h">🔮 Predictor league<span class="spacer"></span><span class="sub">exact +3 · result +1</span></div>
         ${predictors.length ? `<div class="table-wrap"><table class="fm"><thead><tr><th class="num">#</th><th>Player</th><th class="num">Guesses</th><th class="num">Exact</th><th class="num">Result</th><th class="num">Pts</th></tr></thead><tbody>
         ${predictors.filter((r) => S.pmap[r.id]).map((r, i) => `<tr class="${r.id === S.me.id ? 'sel' : ''}"><td class="num dim">${i + 1}</td><td class="name"><a class="plink" href="#/player/${r.id}">${esc(S.pmap[r.id].name)}</a></td>
           <td class="num">${r.n}</td><td class="num g">${r.exact}</td><td class="num c">${r.result}</td><td class="num pts"><b>${r.pts}</b></td></tr>`).join('')}
         </tbody></table></div>` : '<div class="panel-b dim">No predictions scored yet — guess the score on the match page before kick-off.</div>'}
       </div>
-      <div class="panel"><div class="panel-h" style="background:var(--ma);color:#fff">How points work</div><div class="panel-b rules">
+      <div class="panel"><div class="panel-h">How points work</div><div class="panel-b rules">
         <div class="rgrid">
           <span>Win</span><b class="g">+${R.win}</b><span>Draw</span><b class="y">+${R.draw}</b><span>Loss</span><b>${R.loss >= 0 ? '+' : ''}${R.loss}</b>
           <span>Goal</span><b class="g">+${R.goal}</b><span>Assist</span><b class="g">+${R.assist}</b><span>Own goal</span><b class="r">${R.own_goal}</b>
@@ -1896,7 +2394,7 @@ async function adminSquad(el) {
   const all = [...S.players].sort((a, b) => b.active - a.active || a.name.localeCompare(b.name));
   const list = all.filter((p) => !p.is_guest && !p.is_spectator), guests = all.filter((p) => p.is_guest), specs = all.filter((p) => p.is_spectator && !p.is_guest);
   el.innerHTML = `
-  ${sugg.length ? `<div class="panel"><div class="panel-h" style="background:var(--ye);color:#000">⭐ Ability suggestions<span class="spacer"></span><span class="sub">from team-mate ratings</span></div><div class="panel-b">
+  ${sugg.length ? `<div class="panel"><div class="panel-h k-ma">⭐ Ability suggestions<span class="spacer"></span><span class="sub">from team-mate ratings</span></div><div class="panel-b">
     ${sugg.map((x) => `<div class="sug"><span class="nm">${esc(x.name.toUpperCase())}</span><span class="dim">rated ${x.avg.toFixed(1)} (${x.games} games)</span>
       <span><span class="${ablCls(x.rating)}">${x.rating}</span> → <b class="${ablCls(x.suggest)}">${x.suggest}</b> <span class="${x.suggest > x.rating ? 'g' : 'r'}">${x.suggest > x.rating ? '▲' : '▼'}</span></span>
       <button class="btn sm primary" data-apply="${x.id}" data-to="${x.suggest}" data-avg="${x.avg}">Apply</button></div>`).join('')}
@@ -1929,9 +2427,17 @@ function modal(title, bodyHtml, onMount) {
   const md = $('#modal');
   md.innerHTML = `<div class="panel"><div class="panel-h">${esc(title)}<span class="spacer"></span><button class="btn sm ghost" data-close>✕</button></div><div class="panel-b">${bodyHtml}</div></div>`;
   md.hidden = false;
-  const close = () => { md.hidden = true; md.innerHTML = ''; };
-  md.onclick = (e) => { if (e.target === md || e.target.closest('[data-close]')) close(); };
+  if (md._esc) document.removeEventListener('keydown', md._esc);
+  const close = () => { md.hidden = true; md.innerHTML = ''; document.removeEventListener('keydown', md._esc); md._esc = null; };
+  // backdrop tap / Esc: close straight away only if nothing was typed or changed, otherwise ask first
+  const snap = () => $$('input, select, textarea', md).map((x) => (x.type === 'checkbox' || x.type === 'radio' ? x.checked : x.value)).join('\u0000');
+  let start = '';
+  const softClose = () => { if (snap() === start || confirm('Close without saving? What you typed will be lost.')) close(); };
+  md.onclick = (e) => { if (e.target.closest('[data-close]')) close(); else if (e.target === md) softClose(); };
+  md._esc = (e) => { if (e.key === 'Escape' && !md.hidden) { e.preventDefault(); softClose(); } };
+  document.addEventListener('keydown', md._esc);
   onMount($('.panel', md), close);
+  start = snap();
 }
 
 function playerForm(p, done) {
@@ -1970,14 +2476,13 @@ function playerForm(p, done) {
       $('#annrow', root).hidden = !changed;
       if (changed) { f.announce.checked = up; $('#anntxt', root).innerHTML = `Announce in the news: <span class="${up ? 'g' : 'r'}">${up ? '▲' : '▼'} ${p.rating} → ${nv}</span>${up ? '' : ' <span class="dim">(off by default)</span>'}`; }
     };
-    f.onsubmit = async (e) => {
-      e.preventDefault();
+    busySubmit(f, async () => {
       const body = { name: f.name.value, phone: f.phone.value, position: f.position.value, rating: Number(f.rating.value), is_admin: f.is_admin.checked, active: f.active.checked, pin: f.pin.value, is_spectator: f.is_spectator.checked };
       if (guest && !f.phone.value.trim()) { delete body.phone; delete body.is_admin; delete body.active; delete body.pin; delete body.is_spectator; }
       if (!isNew && Number(f.rating.value) !== p.rating) { body.announce = f.announce.checked; body.note = f.note.value; }
       try { isNew ? await api('POST', '/api/players', body) : await api('PUT', `/api/players/${p.id}`, body); close(); toast('Saved'); done(); }
       catch (err) { $('#perr', root).textContent = err.message; }
-    };
+    });
     const del = $('#pdel', root);
     if (del) del.onclick = async () => {
       if (!confirm(`Delete ${p.name} for good? Their history and stats are removed too. (Tip: untick "Active" instead to keep stats.)`)) return;
@@ -2015,7 +2520,7 @@ async function adminMatches(el, arg) {
   <div class="panel"><div class="panel-h">Matches<span class="spacer"></span><button class="btn sm primary" id="new">+ New match</button></div>
     <div class="table-wrap"><table class="fm"><thead><tr><th>Date</th><th class="hide-sm">Venue</th><th>Format</th><th>In</th><th>Score</th><th></th></tr></thead><tbody>
     ${S.matches.map((m) => `<tr class="click" data-id="${m.id}"><td>${fmtShort(m.starts_at)} <span class="dim">${fmtTime(m.starts_at)}</span></td><td class="hide-sm">${esc(m.location)}</td>
-      <td>${m.team_size}v${m.team_size}</td><td>${m.in_count}</td><td>${m.score_a != null ? `${m.score_a}–${m.score_b}` : ''}</td><td><span class="tag ${m.status}">${m.status}</span></td></tr>`).join('')
+      <td>${m.team_size}v${m.team_size}</td><td>${m.in_count}${m.waiting_count ? ` <span class="y">+${m.waiting_count}</span>` : ''}</td><td>${m.score_a != null ? `${m.score_a}–${m.score_b}` : ''}</td><td><span class="tag ${m.status}">${m.status}</span></td></tr>`).join('')
       || '<tr><td colspan="6" class="muted">No matches yet.</td></tr>'}
     </tbody></table></div></div>`;
   const refresh = () => adminMatches(el);
@@ -2026,10 +2531,11 @@ async function adminMatches(el, arg) {
 }
 
 function defaultKickoff() {
-  // copy the last match's weekday/time one week later, otherwise next day at 20:00
-  const last = [...S.matches].sort((a, b) => b.starts_at.localeCompare(a.starts_at))[0];
+  // first weekly slot after the latest match (same weekday/time, never in the past), otherwise next day at 20:00
+  const last = [...S.matches].filter((m) => m.status !== 'cancelled').sort((a, b) => b.starts_at.localeCompare(a.starts_at))[0]
+    || [...S.matches].sort((a, b) => b.starts_at.localeCompare(a.starts_at))[0];
   let d;
-  if (last) { d = dt(last.starts_at); while (d < new Date()) d.setDate(d.getDate() + 7); }
+  if (last) { d = dt(last.starts_at); do d.setDate(d.getDate() + 7); while (d < new Date()); }
   else { d = new Date(); d.setDate(d.getDate() + 1); d.setHours(20, 0, 0, 0); }
   const p = (n) => String(n).padStart(2, '0');
   return { at: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`, last };
@@ -2041,7 +2547,7 @@ function matchForm(m, done) {
   modal(isNew ? 'Schedule match' : 'Edit match', `
     <form id="mf">
       <div class="form-grid">
-        <label class="f"><span>Kick-off</span><input type="datetime-local" name="starts_at" value="${esc(m.starts_at)}" required></label>
+        <label class="f"><span>Kick-off</span><input type="datetime-local" name="starts_at" value="${esc(m.starts_at)}" required><span class="r" id="mclash" hidden></span></label>
         <label class="f"><span>Players per side</span><select name="team_size">${[3, 4, 5, 6, 7, 8, 9, 10, 11].map((n) => `<option value="${n}" ${n === m.team_size ? 'selected' : ''}>${n} v ${n}</option>`).join('')}</select></label>
       </div>
       <label class="f"><span>Venue</span><input type="text" name="location" value="${esc(m.location)}" placeholder="e.g. SC Tašmajdan, pitch 2"></label>
@@ -2056,7 +2562,7 @@ function matchForm(m, done) {
         <label class="f"><span>Score ${esc(m.team_a_name)}</span><input type="number" min="0" max="99" name="score_a" value="${m.score_a ?? ''}"></label>
         <label class="f"><span>Score ${esc(m.team_b_name)}</span><input type="number" min="0" max="99" name="score_b" value="${m.score_b ?? ''}"></label>
       </div>
-      <p class="muted" style="margin-top:0;font-size:18px">After the game: set status to <b>played</b> and enter the score — it goes into the stats.</p>`}
+      <p class="muted" style="margin-top:0;font-size:18px">The score normally comes from the <b>live page</b> (goals tapped in during the game, then Full time). Only type a score here for a game that wasn't scored live: set status to <b>played</b> and enter it — it goes into the stats.</p>`}
       <div class="err" id="merr"></div>
       <div class="btn-row" style="justify-content:space-between">
         ${isNew ? '<span></span>' : '<button type="button" class="btn danger" id="mdel">Delete</button>'}
@@ -2064,15 +2570,28 @@ function matchForm(m, done) {
       </div>
     </form>`, (root, close) => {
     const f = $('#mf', root);
-    f.onsubmit = async (e) => {
-      e.preventDefault();
+    const clash = () => {
+      const o = S.matches.find((x) => x.id !== m.id && x.starts_at === f.starts_at.value);
+      const w = $('#mclash', root);
+      w.hidden = !o; w.textContent = o ? `⚠ There is already a match at this time (${o.status})` : '';
+    };
+    f.starts_at.oninput = clash; f.starts_at.onchange = clash; clash();
+    busySubmit(f, async () => {
       const body = Object.fromEntries(new FormData(f)); body.team_size = Number(body.team_size);
       if (body.status === 'played' && (body.score_a === '' || body.score_b === '')) { $('#merr', root).textContent = 'Enter the score for a played match'; return; }
       try {
+        if (!isNew && body.status === 'played') {
+          // goals recorded live? a different typed score would not match them
+          const { match: full } = await api('GET', `/api/matches/${m.id}`);
+          const goals = full.goals || [];
+          const ga = goals.filter((g) => g.team === 'A').length, gb = goals.filter((g) => g.team === 'B').length;
+          if (goals.length && (Number(body.score_a) !== ga || Number(body.score_b) !== gb)
+            && !confirm(`This match has ${goals.length} live goal${goals.length === 1 ? '' : 's'} (${ga}-${gb}). The score you typed (${body.score_a}-${body.score_b}) will differ from the goals. Save anyway?`)) return;
+        }
         if (isNew) { const r = await api('POST', '/api/matches', body); close(); toast('Match scheduled'); location.hash = `#/match/${r.id}`; }
         else { await api('PUT', `/api/matches/${m.id}`, body); close(); toast('Saved'); done(); }
       } catch (err) { $('#merr', root).textContent = err.message; }
-    };
+    });
     const del = $('#mdel', root);
     if (del) del.onclick = async () => {
       if (!confirm('Delete this match, its sign-ups and line-up?')) return;
@@ -2127,7 +2646,11 @@ function adminSettings(el) {
     e.preventDefault();
     try { const r = await api('PUT', '/api/settings/app', { country_code: e.target.cc.value }); S.cc = r.country_code; toast('Saved'); } catch (err) { fail(err); }
   };
-  $('#cp').onclick = () => navigator.clipboard?.writeText(location.origin).then(() => toast('Copied'), () => {});
+  $('#cp').onclick = () => {
+    const showLink = () => toast(`Couldn't copy — the link is ${location.origin}`);
+    if (!navigator.clipboard) return showLink();
+    navigator.clipboard.writeText(location.origin).then(() => toast('Copied'), showLink);
+  };
 }
 
 // ---------- boot ----------

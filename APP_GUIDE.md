@@ -38,15 +38,15 @@ Login matches the **last 8 digits** of the phone, so `+381 64…`, `064…`, `00
 2. **Sign-up:** everyone taps IN / OUT or 👀 watch (`attendance.status` = `in|out|watch`). First come, first served: anyone past `2 × team_size` is on the **waiting list** and moves up when someone drops. Dropping out < 24 h before kick-off is logged in `late_drops` (badge). Admins can set anyone's status and the **PAID** flag.
 3. **Line-up (P303 Teams):** admin picks formations and places players on a pitch (`lineups.team` A/B, `slot` 0 = goalkeeper, higher = outfield/bench). **Auto-balance** splits by strength (60% ability 0–10 + 40% recent rating form), keeps the two best keepers apart; 🔀 Shuffle gives another fair split. Per-match keeper role in `attendance.role` (`gk` / `out`). Save as draft or **Publish**, then share to WhatsApp.
 4. **Predictions:** until kick-off, anyone guesses the score (`predictions`; exact = 3 pts, right result = 1). Locked at kick-off.
-5. **Live score (P310):** opens 30 min before the start. **▶ Kick off** sets `kicked_off_at` + `clock_started`. Anyone taps scorer then assist (or own goal); goals land in `goals` with **`created_at` = the moment it was tapped** (that's the goal's time). Everyone's screen refreshes every few seconds.
-6. **Full time:** sets `status='played'`, `ended_at`. Anyone may press it 30+ min after kick-off, admins any time. If it's pressed late, you pick when it really ended; goals that were tapped in after that moment can be **moved to the final whistle** (`move_late_goals`). Admins can change full time later.
+5. **Live score (P310):** opens 30 min before the start. **▶ Kick off** sets `kicked_off_at` + `clock_started`. Anyone taps scorer then assist (or the OWN GOAL button); goals land in `goals` with **`created_at` = the moment it was tapped** (that's the goal's time) unless a `minute` / `minutes_ago` was given. A 6-second UNDO bar follows every goal. **Tapping a goal row opens the edit sheet**: scorer, assist, own goal, minute, delete (server recomputes the team and the score). Everyone's screen refreshes every few seconds. Each goal comes back with a server-computed `minute`; `can_edit_goals` says whether the current user may change goals (anyone while live, admins only once the match is played).
+6. **Full time:** sets `status='played'`, `ended_at`. Anyone may press it 30+ min after kick-off, admins any time. If it's pressed late, you pick when it really ended; goals that were tapped in after that moment can be **moved to the final whistle** (`move_late_goals`). Admins can change full time later, **reopen** a finished match (`POST /reopen`: back to upcoming, goals kept) to fix it on the live page and press Full time again, and add/edit goals of a played match with the right minute. Milestone news of that match is recomputed after every such edit.
 7. **After the game:**
    - **MOTM vote** for 24 h (`motm_votes`): everyone who played (line-up ∪ IN) or watched votes, not for themselves. Winner is posted to the news automatically.
    - **Team-mate ratings** for 72 h (`ratings`, trimmed mean) → "Rtg" column, form for auto-balance, ability suggestions for admins.
    - **Points and table (P305):** computed on the fly from played matches (see §7).
    - **News (P101):** automatic posts for MOTM, milestones (10/25/50… goals, hat-tricks, clean sheets, win streaks, top rated), ability changes, photo, video, polls; plus admin announcements. Unread count in the header `[NEWS n]`.
    - **Photo** of the team per match (stored in `DATA_DIR/photos`) and **YouTube video link** (the owner films with two phones and makes the video with AutoCam, a separate project in `../fudbal-autocam`).
-8. **"Your to-do"** box on the home page (`GET /api/todo`) nags each person: add email, vote MOTM, rate players, predict, vote in an open poll.
+8. **"Your to-do"** box on the home page (`GET /api/todo`) nags each person: **reply IN/OUT for the next match** (type `reply`, always first), add email, vote MOTM, rate players, predict, vote in an open poll.
 
 Other pages: **P304 Results** (fixtures list), **P306 Player profile** (form, goals, badges, best partner, rivals, head-to-head), **P312 Rate**, **P320 Poll** (e.g. where the half-season dinner is), **P190 What's new**, **P180 Your email**, **P399 Admin** (Squad, Matches, Emails, Activity, Settings).
 
@@ -56,7 +56,8 @@ Hash routes handled by `route()` in `app.js`:
 
 | Hash | Page | Function |
 |---|---|---|
-| `#/match` (home) / `#/match/:id[/motm|predict]` | P302 Match | `viewMatch` |
+| `#/match` (home) | P302 Home: match card with IN/OUT/WATCH first, one-line to-do, last result (while `last_id` is set, 72 h), news line, compact squad with expandable groups, collapsed admin strip | `viewHome` (+ `matchCardHtml`, `choiceHtml`, `bindMatch`, `lastResultHtml`, `squadBlock`, `admStrip`, `newsLine`) |
+| `#/match/:id[/motm|predict]` | P302 Match detail (all panels) | `viewMatch` |
 | `#/tactics[/:id]` | P303 Teams (line-up editor) | `viewTactics` / `renderTactics` |
 | `#/live/:id` | P310 Live score | `viewLive` |
 | `#/fixtures` | P304 Results | `viewFixtures` |
@@ -107,7 +108,7 @@ Top to bottom: schema + migrations → helpers (phone normalising, password hash
 - `route(method, '/api/x/:id', (req, res, { user, body, params, query }) => …, { public, maxBody })`. Every route needs a logged-in user unless `public: true`.
 - Errors: `bad('message')` → 400 with that text shown to the user as a toast; `new HttpError(403|404|409, msg)`; `requireAdmin(user)`.
 - Replies: `send(res, status, json)`. Most match actions return `{ match: matchDetail(id, user) }` so the page redraws from one object.
-- Background jobs: every 5 min `announceMotm()` + `announceMilestones()`; every 1 min `closeDuePolls()`. They also run on the relevant reads.
+- Background jobs: every 5 min `announceMotm()` + `announceMilestones()`; every 1 min `closeDuePolls()`. They also run at startup, after Full time and after goal edits on a played match (`refreshMilestones`), **not** on `GET /api/news`.
 - `GET /api/backup` = whole DB via `VACUUM INTO` (photos are **not** included).
 
 ## 9. How `public/app.js` is organised
@@ -135,7 +136,11 @@ Top to bottom: schema + migrations → helpers (phone normalising, password hash
 
 ## 11. Gotchas
 
-- A goal's time is when it was tapped, so late-entered goals sit after the real end (handled by `move_late_goals`).
+- A goal's time is when it was tapped unless a minute was given; `move_late_goals` at Full time still exists for goals tapped after the real end. Goal times must fall between kick-off and full time. **One minute rule** (`matchMinute` on both sides): 0:00–0:59 after kick-off is minute 1; match length = minutes rounded up (63:00 → 63'); a goal's minute never exceeds the length.
+- `GET /api/matches` rows carry `in_count` (capped at capacity) and `waiting_count`; the response also has `next_id` and `last_id`.
+- Goal routes: anyone while the match is upcoming and live is open; **admins only** once it is played (403 otherwise). `DELETE` of a missing goal is 404 and never touches the score; a hand-typed score is only overwritten when the match has live goals or the clock was started.
+- A malformed URL (`/%E0%A4%A`) used to crash the process; the request handler now answers 400. Login attempts are rate-limited per IP **and** per phone.
+- Tapping your current IN/OUT choice again does nothing; only the "clear my reply" link (with confirm) removes a reply.
 - `starts_at` / `closes_at` are local strings; compare with `Date.parse()` on the server (Belgrade TZ) and in the browser (user's TZ, same city).
 - Points and the table use the **line-up**; MOTM/rating eligibility uses line-up ∪ IN (`playedIds`) plus watchers.
 - Guests can't log in; spectators can't play; both are left out of the table.
